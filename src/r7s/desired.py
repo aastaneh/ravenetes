@@ -10,15 +10,15 @@ from __future__ import annotations
 from collections.abc import Collection
 from dataclasses import dataclass, field
 
-from .backend.base import InstanceSpec, client_name
+from .backend.base import InstanceSpec
 from .endpoints import EndpointError, parse_device_port, parse_endpoint
-from .hosts import default_host, host_for, host_specs
+from .hosts import DRIVERS, default_host, host_for, host_specs, jack_port_name
 from .hw.inventory import Hardware
 from .hw.resolve import DeviceResolution
 from .loader import LoadResult
 from .lv2.model import Plugin
 from .lv2.world import PluginWorld
-from .schema import Device, ParamMapping, Rig, param_initial
+from .schema import Device, Display, ParamMapping, Rig, param_initial
 from .validate import SECTIONS, scale_point_value
 
 
@@ -32,6 +32,15 @@ class DesiredPlugin:
     baseline: dict[str, float] = field(default_factory=dict)
     preset_label: str | None = None
     cc: dict[str, ParamMapping] = field(default_factory=dict)  # symbol -> CC mapping
+    driver: str = "jalv"  # the host's driver: it decides JACK port names
+    window: bool = False  # open its native window (ui: true, on a host that has windows)
+    windows_possible: bool = False  # the host could show one (driver has windows, display isn't never)
+
+    def jack_port(self, symbol: str) -> str:
+        """Full JACK name of one of this plugin's ports, given its LV2 symbol."""
+        port = self.plugin.port(symbol) if self.plugin else None
+        short = jack_port_name(self.driver, self.plugin, port) if port else symbol
+        return f"{self.spec.client}:{short}"
 
     def launch_params(self) -> dict[str, float]:
         """Values to pass with -c: explicit ones and anything that differs from
@@ -120,6 +129,8 @@ def compute_desired(
         if host not in hosts:
             desired.errors.append(f"{p.id}: no PluginHost named {host!r}")
             continue
+        hspec = hosts[host]
+        caps = DRIVERS[hspec.driver]
         if p.format != "lv2":
             desired.errors.append(f"{p.id}: {p.format} plugins aren't supported")
             continue
@@ -136,6 +147,9 @@ def compute_desired(
             if preset is None or preset.error:
                 desired.errors.append(f"{p.id}: {why or preset.error}")
                 continue
+            if hspec.driver == "carla" and not preset.label:
+                desired.errors.append(f"{p.id}: preset {p.preset!r} has no label, and Carla loads presets by name")
+                continue
             controls = {q.symbol for q in plugin.ports if q.is_control_input}
             params.update({s: v for s, v in preset.port_values.items() if s in controls})
         baseline = dict(params)
@@ -151,15 +165,21 @@ def compute_desired(
             if f is not None:
                 params[sym] = f
                 explicit.add(sym)
-        # `ui` is accepted but not acted on in v1, so toggling it never restarts a plugin.
-        spec = InstanceSpec(
-            id=p.id, uri=p.lv2, host=host, bundle=p.bundle,
-            preset_path=preset.path if preset else None,
-            preset_uri=preset.uri if preset and not preset.path else None,
-        )
+        # `ui` isn't part of the instance: windows open and close live.
+        if hspec.driver == "carla":
+            spec = InstanceSpec(id=p.id, uri=p.lv2, host=host, bundle=p.bundle,
+                                preset_label=preset.label if preset else None)
+        else:
+            spec = InstanceSpec(
+                id=p.id, uri=p.lv2, host=host, bundle=p.bundle,
+                preset_path=preset.path if preset else None,
+                preset_uri=preset.uri if preset and not preset.path else None,
+            )
+        possible = caps.ui and hspec.display != Display.never and plugin.has_ui
         desired.plugins[p.id] = DesiredPlugin(
             spec=spec, params=params, explicit=explicit, plugin=plugin, cc=cc, baseline=baseline,
             preset_label=(preset.label or preset.uri) if preset else None,
+            driver=hspec.driver, window=bool(p.ui) and possible, windows_possible=possible,
         )
 
     inline_cache: dict[str, DeviceResolution] = {}
@@ -170,7 +190,7 @@ def compute_desired(
         except EndpointError as e:
             return None, str(e)
         if ep.node in desired.plugins:
-            return f"{client_name(ep.node)}:{ep.port}", None
+            return desired.plugins[ep.node].jack_port(ep.port), None
         if any(pp.id == ep.node for pp in rig.spec.plugins):
             return None, f"plugin {ep.node!r} isn't running"
         dp = parse_device_port(ep.port)

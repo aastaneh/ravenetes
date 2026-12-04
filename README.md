@@ -113,6 +113,22 @@ third_party/jalv/build.sh
 The patches and the bugs behind them are documented in
 [`third_party/jalv/`](third_party/jalv/UPSTREAM.md).
 
+### Optional: Carla, for plugin windows
+
+r7s can also run plugins inside [Carla](https://kx.studio/Applications:Carla),
+which lets a plugin show its own window while r7s keeps controlling it
+(jalv can't do both). You only need it on machines that use a
+`driver: carla` PluginHost (see [Writing rigs](#writing-rigs)). The distro
+packages are enough; there's nothing to build:
+
+```bash
+sudo apt install carla python3-pyqt5   # Carla's engine, and the system Qt
+```
+
+`python3-pyqt5` is the system's Qt for Python. It comes with `carla`
+anyway; it's listed because the plugin-window tray (planned) uses it.
+Ubuntu 26.04 ships Carla 2.5.10, which loads LV2 plugins in r7s today.
+
 ### 3. r7s itself
 
 r7s isn't on PyPI yet, so install from this checkout with
@@ -399,11 +415,35 @@ apiVersion: r7s/v1
 kind: PluginHost
 metadata: {name: jalv}          # same name as the built-in host, so it replaces it
 spec:
-  driver: jalv                  # jalv today; carla and mod-host are planned
-  display: auto                 # auto | always | never: may plugins open windows?
+  driver: jalv                  # jalv | carla (mod-host is planned)
   jalv:
     path: ~/.local/opt/r7s-jalv/bin/jalv
+---
+apiVersion: r7s/v1
+kind: PluginHost
+metadata: {name: carla}
+spec:
+  driver: carla                 # needs Carla installed (see Install)
+  display: auto                 # auto | always | never: may plugins open windows?
+  carla:
+    process: shared             # shared: one Carla for all its plugins | perPlugin
 ```
+
+To give a plugin its window, run it on a Carla host and set `ui: true`:
+
+```yaml
+    - id: verb
+      lv2: "urn:zamaudio:ZamVerb"
+      host: carla
+      ui: true                  # open its window when it starts
+```
+
+`ui: true` means "open the window at start". Close it whenever you like:
+r7s doesn't reopen it until an apply changes `ui` (or `display`), or the
+plugin restarts. Both are applied live, without restarting the plugin.
+Rigs still name ports by their LV2 symbols on Carla hosts; r7s translates
+them to Carla's port names. With `process: shared`, a crash of the Carla
+process restarts all of its plugins together (one `HostCrashed` event).
 
 Which host runs a plugin? The first of these that is set:
 1. `host:` on the plugin
@@ -525,10 +565,11 @@ r7s is architecture-independent (Python, plus a jalv you build on the Pi).
 
 ## Limitations
 
-- **No plugin windows.** Plugins run headless. jalv can't show a plugin's
-  own GUI and still take live parameter changes, so `ui: true` only produces
-  a warning. Use presets for settings that need the GUI. Native windows are
-  planned via Carla.
+- **Plugin windows need Carla.** On jalv hosts plugins run headless: jalv
+  can't show a plugin's own GUI and still take live parameter changes. Run
+  the plugin on a `driver: carla` PluginHost instead. There's no way yet to
+  reopen a window you closed short of toggling `ui`; a tray icon for that
+  is planned.
 - **LV2 only.** VST3/CLAP are reserved in the schema; see the roadmap.
 - **PipeWire for hardware.** Under plain jackd, plugins and plugin-to-plugin
   cables work, but hardware connections can't be resolved.
@@ -544,8 +585,9 @@ Planned or under consideration, roughly in priority order:
 
 - **Rig banks and Program Change:** switch rigs (or parameter "Scenes"
   within a rig) from a foot controller's program changes.
-- **Carla driver** (a PluginHost with `driver: carla`): native plugin
-  windows, plus VST3, CLAP and VST2 plugins.
+- **Plugin window tray:** a system tray icon listing the active rig's
+  plugins, to open and close their windows (plus `r7sctl window`).
+- **VST2/VST3 on the Carla driver,** and CLAP with a newer Carla.
 - **mod-host driver:** a single-process headless engine for small
   devices.
 - **MIDI filtering on connections** (e.g. `channels: [10]`), without a

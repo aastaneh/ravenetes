@@ -309,9 +309,12 @@ def register(main: click.Group) -> None:  # noqa: C901 (one place for all comman
                     extra = p.get("lastError") or (f"exit {p['lastExit']}" if p.get("lastExit") is not None else "")
                     if p.get("retryIn"):
                         extra += f", retry in {p['retryIn']}s"
+                    window = p.get("window")
                     rows.append(["  " + pid, p.get("state"), p.get("host") or "-", p.get("pid") or "-",
-                                 p.get("restarts", 0), p.get("client"), extra.strip(", ")])
-                click.echo(_table(rows, ["  ID", "STATE", "HOST", "PID", "RESTARTS", "JACK CLIENT", "NOTE"]))
+                                 p.get("restarts", 0), p.get("client"),
+                                 "-" if window in (None, "unsupported") else window, extra.strip(", ")])
+                click.echo(_table(rows, ["  ID", "STATE", "HOST", "PID", "RESTARTS", "JACK CLIENT", "WINDOW",
+                                         "NOTE"]))
             if st.get("connections"):
                 click.echo("\nConnections:")
                 rows = [["  " + c["from"], c["to"], c["state"], c.get("reason") or ""] for c in st["connections"]]

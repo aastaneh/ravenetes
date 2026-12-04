@@ -55,7 +55,9 @@ class Rig:
 
     def make_backend(self, name, spec, res):
         self.made.append(name)
-        return self.backends.setdefault(name, FakeBackend(self.world, self.graph))
+        return self.backends.setdefault(name, FakeBackend(
+            self.world, self.graph, driver=spec.driver,
+            shared=spec.driver == "carla" and spec.settings.process == "shared"))
 
     def snapshot(self):
         if self.hw_fail:
@@ -363,3 +365,104 @@ def test_a_host_that_cant_start_fails_its_plugins(h):
     assert h.rig_status()["plugins"]["amp"]["state"] != "Running"
     assert "host/jalv: the carla driver isn't implemented yet" in st["problems"]
     assert any(e.reason == "StartFailed" and "unavailable" in e.message for e in h.r.events)
+
+
+CARLA = """
+apiVersion: r7s/v1
+kind: PluginHost
+metadata: {name: carla}
+spec: {driver: carla, display: auto}
+"""
+
+
+def carla_rig(ui="true", extra=""):
+    return rig_doc(
+        plugins=f"[{{id: amp, lv2: '{AMP}', host: carla, ui: {ui}}}, {{id: syn, lv2: '{SYNTH}', host: carla}}]",
+        audio="[{from: 'syn:out_l', to: 'amp:in'}, {from: 'amp:out', to: 'scarlett:playback_l'}]",
+        midi="[]",
+    ) + extra
+
+
+def window_events(h, pid="amp"):
+    return [(e.reason, e.fields.get("by")) for e in h.r.events
+            if e.object == f"plugin/{pid}" and e.reason.startswith("Window")]
+
+
+def test_carla_port_names_are_mapped_from_symbols(h):
+    h.put(DEVICE + "---" + CARLA + "---" + carla_rig())
+    h.sync()
+    st = h.rig_status()
+    assert st["phase"] == "Ready", st
+    conns = {c["from"]: (c["jackFrom"], c["jackTo"]) for c in st["connections"]}
+    assert conns["syn:out_l"] == ("r7s-syn:Out L", "r7s-amp:In")
+    assert ("r7s-syn:Out L", "r7s-amp:In") in h.graph.edges
+
+
+def test_ui_true_opens_the_window_at_start_and_a_user_close_sticks(h):
+    h.put(DEVICE + "---" + CARLA + "---" + carla_rig())
+    h.sync()
+    amp = h.backends["carla"].latest("amp")
+    assert amp.window and amp.window_calls == [True]
+    assert h.rig_status()["plugins"]["amp"]["window"] == "open"
+    assert h.rig_status()["plugins"]["syn"]["window"] == "unsupported"  # synth has no UI
+    amp.user_closes_window()
+    h.sync(3)
+    assert not amp.window and amp.window_calls == [True]  # not reopened
+    assert h.rig_status()["plugins"]["amp"]["window"] == "closed"
+    assert window_events(h) == [("WindowOpened", "r7s"), ("WindowClosed", "user")]
+
+
+def test_ui_changes_are_applied_live_without_a_restart(h):
+    h.put(DEVICE + "---" + CARLA + "---" + carla_rig())
+    h.sync()
+    amp = h.backends["carla"].latest("amp")
+    amp.user_closes_window()
+    h.put(carla_rig(ui="false"))
+    h.sync()
+    h.put(carla_rig(ui="true"))
+    h.sync()
+    assert h.backends["carla"].latest("amp") is amp and amp.alive()
+    assert amp.window and amp.window_calls[-1] is True  # reopened by the spec change
+
+
+def test_display_never_and_no_session(h):
+    h.put(DEVICE + "---" + CARLA.replace("display: auto", "display: never") + "---" + carla_rig())
+    h.sync()
+    amp = h.backends["carla"].latest("amp")
+    assert amp.window_calls == [] and h.rig_status()["plugins"]["amp"]["window"] == "unsupported"
+    # display back to auto: applied live, no restart, window opens
+    h.put(CARLA)
+    h.sync()
+    assert h.backends["carla"].latest("amp") is amp and amp.window
+    # no graphical session: headless, one NoDisplay event
+    h.put(CARLA.replace("name: carla", "name: carla2") + "---" + carla_rig().replace("host: carla", "host: carla2"))
+    h.r._make_backend = lambda name, spec, res: h.backends.setdefault(name, _no_session(h))
+    h.sync(3)
+    assert sum(e.reason == "NoDisplay" for e in h.r.events) == 1
+
+
+def _no_session(h):
+    b = FakeBackend(h.world, h.graph, driver="carla")
+    b.display_ok = False
+    return b
+
+
+def test_a_shared_host_crash_is_one_event_and_everything_restarts(h):
+    h.put(DEVICE + "---" + CARLA + "---" + carla_rig())
+    h.sync()
+    carla = h.backends["carla"]
+    carla.crash_shared(-11)
+    h.sync()
+    crashes = [e for e in h.r.events if e.reason in ("HostCrashed", "Crashed")]
+    assert [e.reason for e in crashes] == ["HostCrashed"] and crashes[0].fields["plugins"] == ["amp", "syn"]
+    h.clock.t += 2
+    h.sync()
+    assert carla.latest("amp").alive() and carla.latest("syn").alive()
+
+
+def test_replacing_or_removing_a_host_closes_its_backend(h):
+    h.put(DEVICE + "---" + CARLA + "---" + carla_rig())
+    h.sync()
+    h.put(CARLA.replace("display: auto", "display: auto, carla: {process: perPlugin}"))
+    h.sync()
+    assert h.backends["carla"].closed == 1

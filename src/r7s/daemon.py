@@ -20,6 +20,7 @@ from urllib.parse import parse_qs, urlparse
 from . import __version__
 from .api import Api, dumps
 from .backend.base import Backend, BackendError
+from .backend.carla import CarlaBackend
 from .backend.jalv import JalvBackend, clear_work_tree
 from .config import resolve_plugin_paths
 from .hw import inventory
@@ -154,13 +155,22 @@ def make_backend(name: str, spec: PluginHostSpec, res: LoadResult, state_dir: Pa
     """The backend for one PluginHost. Each host gets its own work dir, so a
     host starting up never clears files under another host's plugins."""
     work_dir = state_dir / "hosts" / name if state_dir is not None else None
+    paths = resolve_plugin_paths((), res).paths
     if spec.driver == "jalv":
-        return JalvBackend(resolve_plugin_paths((), res).paths, spec.settings.path, work_dir)
+        return JalvBackend(paths, spec.settings.path, work_dir)
+    if spec.driver == "carla":
+        return CarlaBackend(name, spec.settings.process, paths, [str(b) for b in rig_bundles(res)],
+                            work_dir, spec.display.value)
     raise BackendError(f"the {spec.driver} driver isn't implemented yet")
 
 
 def backend_key(name: str, spec: PluginHostSpec, res: LoadResult):
-    return (spec.model_dump_json(), tuple(resolve_plugin_paths((), res).paths))
+    """What restarts a host's plugins when it changes. `display` isn't in it:
+    the reconciler applies it live (it only opens and closes windows)."""
+    key = [spec.model_dump_json(exclude={"display"}), tuple(resolve_plugin_paths((), res).paths)]
+    if spec.driver == "carla":
+        key.append(tuple(str(b) for b in rig_bundles(res)))  # a shared helper's LV2_PATH
+    return tuple(key)
 
 
 def _stderr_is_journal() -> bool:

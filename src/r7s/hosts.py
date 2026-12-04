@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .loader import LoadResult
+from .lv2.model import Plugin, Port
 from .schema import BUILTIN_HOST, JalvHostSpec, PluginHostSpec, PluginSpec, RigSpec
 
 
@@ -23,9 +24,26 @@ class Capabilities:
 
 DRIVERS: dict[str, Capabilities] = {
     "jalv": Capabilities(frozenset({"lv2"}), ui=False, presets=True),
-    "carla": Capabilities(frozenset({"lv2", "vst3", "clap"}), ui=True, presets=False, implemented=False),
+    # VST2/VST3 need plugin metadata r7s doesn't read yet; CLAP needs a newer Carla.
+    "carla": Capabilities(frozenset({"lv2"}), ui=True, presets=True),
     "mod-host": Capabilities(frozenset({"lv2"}), ui=False, presets=False, implemented=False),
 }
+
+
+def jack_port_name(driver: str, plugin: Plugin, port: Port) -> str:
+    """The JACK port a driver registers for an LV2 port.
+
+    jalv uses the symbol. Carla uses the port's name for audio and CV, and
+    its own `events-in`/`events-out` when the plugin has exactly one MIDI
+    port in that direction (several MIDI ports keep their names).
+    """
+    if driver != "carla":
+        return port.symbol
+    if port.type == "midi":
+        same = [q for q in plugin.ports if q.type == "midi" and q.direction == port.direction]
+        if len(same) == 1:
+            return "events-in" if port.direction == "input" else "events-out"
+    return port.name
 
 
 def config_spec(resources: LoadResult):

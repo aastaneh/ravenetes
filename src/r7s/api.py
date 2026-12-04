@@ -77,7 +77,7 @@ class Api:
         diags = validate_structure(combined, strict_refs=True)
         if incoming.resources:
             world = self.make_world(combined)
-            diags += [d for d in validate_environment(incoming, world) if d.severity != "info"]
+            diags += [d for d in validate_environment(incoming, world, combined) if d.severity != "info"]
             diags += self._hw_warnings(incoming, combined)
         return diags
 

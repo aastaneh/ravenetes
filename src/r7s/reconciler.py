@@ -52,6 +52,7 @@ class Managed:
     applied: dict[str, float]  # last values enforced from the spec
     live: dict[str, float]  # last values sent from any source
     started_at: float
+    window: bool = False  # window state r7s last enforced (a user's close doesn't change it)
 
 
 @dataclass
@@ -74,7 +75,9 @@ class Reconciler:
         hw_snapshot: Callable[[], Hardware],
         clock: Callable[[], float] = time.monotonic,
         # What counts as a change to a host: a new key rebuilds its backend.
-        backend_key: Callable[[str, PluginHostSpec, LoadResult], object] = lambda name, spec, res: spec,
+        # `display` is left out: it's applied live.
+        backend_key: Callable[[str, PluginHostSpec, LoadResult], object] = (
+            lambda name, spec, res: spec.model_dump_json(exclude={"display"})),
         make_cc_router: Callable[[Callable[[str, str, float], None]], object] | None = None,
         eventlog: EventLog | None = None,
         make_sink: Callable[[str], object] | None = None,
@@ -99,6 +102,7 @@ class Reconciler:
         self._host_specs: dict[str, PluginHostSpec] = {}
         self._host_errors: dict[str, str] = {}  # hosts whose backend couldn't be made
         self._stored_hosts: set[str] = set()
+        self._no_display: set[str] = set()  # hosts already told there's no graphical session
         self.world: PluginWorld | None = None
         self._world_rev = -1
         self.hw: Hardware | None = None
@@ -180,6 +184,18 @@ class Reconciler:
     def _stop_all(self, why: str) -> None:
         for pid in list(self.managed):
             self._stop_instance(pid, why)
+        for name in list(self.backends):
+            self._close_backend(name)
+
+    def _close_backend(self, name: str) -> None:
+        """Stop a backend's own processes (a shared Carla helper)."""
+        backend = self.backends.pop(name, None)
+        close = getattr(backend, "close", None)
+        if close is not None:
+            try:
+                close()
+            except Exception:
+                log.exception("closing host %s", name)
 
     def shutdown(self) -> None:
         if self.cc_router is not None:
@@ -272,7 +288,9 @@ class Reconciler:
         self._note_devices(desired)
         self._note_audio_engine(graph)
 
-        # 1. notice instances that died on their own
+        # 1. notice instances that died on their own. Plugins sharing a
+        # process (a shared Carla helper) die together: one HostCrashed event.
+        shared_deaths: dict[tuple[str, int | None], list[str]] = {}
         for pid, m in list(self.managed.items()):
             if not m.instance.alive():
                 rc = m.instance.exit_code()
@@ -281,12 +299,20 @@ class Reconciler:
                 rec.last_exit = rc
                 rec.tail = m.instance.output_tail()
                 rec.next_attempt = now + rec.backoff
-                self.event("plugin", "Crashed", f"plugin/{pid}",
-                           f"exited with {rc}; restarting in {rec.backoff:g}s")
+                if getattr(m.instance, "shared", False) and rc is not None:
+                    shared_deaths.setdefault((m.spec.host, m.instance.pid), []).append(pid)
+                else:
+                    self.event("plugin", "Crashed", f"plugin/{pid}",
+                               f"exited with {rc}; restarting in {rec.backoff:g}s")
                 rec.backoff = min(rec.backoff * 2, BACKOFF_MAX)
                 # Keep edge ownership: JACK dropped the edges with the client,
                 # and they're reported as "Restored" when it comes back.
                 del self.managed[pid]
+        for (host, proc), pids in shared_deaths.items():
+            rc = self.crashes[pids[0]].last_exit
+            self.event("host", "HostCrashed", f"host/{host}",
+                       f"host process {proc} exited with {rc}, taking {', '.join(sorted(pids))} with it; restarting",
+                       plugins=sorted(pids))
 
         # 2. stop what's no longer wanted, or wanted differently
         for pid, m in list(self.managed.items()):
@@ -341,6 +367,11 @@ class Reconciler:
                         self.event("plugin", "ParameterFailed", f"plugin/{pid}", f"{sym}: {e}")
                         break
 
+        # 4b. native windows: open/close when the spec's intent changes; a
+        # window the user closed stays closed (docs/DESIGN.md, PluginHost)
+        for pid, m in self.managed.items():
+            self._sync_window(pid, m, desired.plugins.get(pid))
+
         # 5. connections
         ports = graph.ports()
         present = graph.connections()
@@ -384,6 +415,42 @@ class Reconciler:
 
         self._publish(resources, desired, graph.ports(), graph.connections(), revision)
 
+    def _sync_window(self, pid: str, m: Managed, want) -> None:
+        inst = m.instance
+        for ev in getattr(inst, "take_events", list)():
+            if ev["kind"] == "window":
+                if ev["by"] == "crash":
+                    self.event("plugin", "WindowClosed", f"plugin/{pid}", "its window crashed", by="crash")
+                else:
+                    reason = "WindowOpened" if ev["open"] else "WindowClosed"
+                    self.event("plugin", reason, f"plugin/{pid}",
+                               f"window {'opened' if ev['open'] else 'closed'} by the user", by="user")
+            elif ev["kind"] == "error":
+                self.event("plugin", "PluginError", f"plugin/{pid}", ev["message"])
+        if want is None or not getattr(inst, "has_window", False):
+            return
+        backend = self.backends.get(m.spec.host)
+        target = want.window
+        if target and backend is not None and not getattr(backend, "can_show_windows", lambda: True)():
+            if m.spec.host not in self._no_display:
+                self._no_display.add(m.spec.host)
+                self.event("host", "NoDisplay", f"host/{m.spec.host}",
+                           "plugins asked for windows, but r7sd can't reach a graphical session; running headless")
+            target = False
+        if target == m.window:
+            return
+        was_open = getattr(inst, "window", False)
+        try:
+            inst.set_window(target)
+        except BackendError as e:
+            self.event("plugin", "WindowFailed", f"plugin/{pid}", str(e))
+            return
+        m.window = target
+        if target != was_open:
+            self.event("plugin", "WindowOpened" if target else "WindowClosed", f"plugin/{pid}",
+                       f"window {'opened' if target else 'closed'} ({'ui: true' if target else 'spec changed'})",
+                       by="r7s")
+
     def _sync_hosts(self, resources: LoadResult) -> None:
         """Make one backend per PluginHost; rebuild a host's backend (and
         restart only its plugins) when its settings change."""
@@ -392,20 +459,24 @@ class Reconciler:
         self._stored_hosts = {r.name for r in resources.of_kind("PluginHost")}
         for name in [n for n in self._host_keys if n not in specs]:
             self._stop_host_plugins(name, f"PluginHost {name} was deleted")
-            self.backends.pop(name, None)
+            self._close_backend(name)
             self._host_keys.pop(name, None)
             self._host_errors.pop(name, None)
         for name, spec in specs.items():
             key = self._backend_key(name, spec, resources)
             if name in self._host_keys and self._host_keys[name] == key:
+                backend = self.backends.get(name)
+                if backend is not None and hasattr(backend, "display"):
+                    backend.display = spec.display.value  # live: only opens and closes windows
                 continue
             if name in self._host_keys:
                 n = self._stop_host_plugins(name, f"PluginHost {name} changed; restarting")
                 self.event("host", "HostChanged", f"host/{name}",
                            "settings changed" + (f"; restarting {n} plugin(s)" if n else ""))
             self._host_keys[name] = key
-            self.backends.pop(name, None)
+            self._close_backend(name)
             self._host_errors.pop(name, None)
+            self._no_display.discard(name)
             try:
                 backend = self._make_backend(name, spec, resources)
             except BackendError as e:
@@ -413,6 +484,8 @@ class Reconciler:
                 self.event("host", "HostProblem", f"host/{name}", str(e))
                 continue
             self.backends[name] = backend
+            if hasattr(backend, "on_change"):
+                backend.on_change = self.poke  # e.g. a window closed by the user
             for problem in backend.problems():
                 self.event("host", "HostProblem", f"host/{name}", problem)
 
@@ -474,11 +547,15 @@ class Reconciler:
                 st = {"uri": want.spec.uri, "host": want.spec.host, "client": want.spec.client,
                       "restarts": rec.restarts if rec else 0}
                 if m is not None:
-                    up = all(f"{want.spec.client}:{p.symbol}" in ports
+                    up = all(want.jack_port(p.symbol) in ports
                              for p in (want.plugin.ports if want.plugin else [])
                              if p.type in ("audio", "midi", "cv"))
                     st.update(state="Running" if up else "Starting", pid=m.instance.pid,
                               uptime=round(now - m.started_at, 1))
+                    if want.windows_possible and getattr(m.instance, "has_window", False):
+                        st["window"] = "open" if getattr(m.instance, "window", False) else "closed"
+                    else:
+                        st["window"] = "unsupported"
                     ready &= up
                 else:
                     ready = False

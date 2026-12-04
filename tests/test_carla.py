@@ -1,0 +1,143 @@
+import os
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from r7s.backend.base import BackendError, InstanceSpec
+from r7s.backend.carla import CarlaBackend
+from r7s.hosts import jack_port_name
+from r7s.lv2.world import PluginWorld
+from r7s.validate import validate_environment, validate_structure
+
+from .conftest import LV2_DIR, parse, rig
+
+FAKE = [sys.executable, str(Path(__file__).with_name("carlafake.py"))]
+
+
+def backend(process="shared", **kw) -> CarlaBackend:
+    return CarlaBackend("carla", process, ["/lv2"], command=FAKE, env=dict(os.environ, **kw.pop("env", {})), **kw)
+
+
+def wait_for(cond, timeout=2.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.01)
+    return cond()
+
+
+def test_shared_plugins_live_in_one_helper():
+    b = backend()
+    a = b.start(InstanceSpec("a", "urn:a", host="carla"), {"gain": 1.0})
+    c = b.start(InstanceSpec("c", "urn:c", host="carla"), {})
+    assert a.pid == c.pid and a.shared and a.has_window
+    a.stop()
+    assert not a.alive() and c.alive()
+    b.close()
+    assert wait_for(lambda: not c.alive())
+
+
+def test_per_plugin_helpers_are_separate():
+    b = backend("perPlugin")
+    a = b.start(InstanceSpec("a", "urn:a", host="carla"), {})
+    c = b.start(InstanceSpec("c", "urn:c", host="carla"), {})
+    assert a.pid != c.pid and not a.shared
+    a.stop()
+    assert not a.alive() and c.alive()
+    c.stop()
+
+
+def test_a_failed_load_and_a_failed_start_are_backend_errors():
+    b = backend()
+    with pytest.raises(BackendError, match="cannot load urn:fail"):
+        b.start(InstanceSpec("x", "urn:fail", host="carla"), {})
+    assert b.start(InstanceSpec("y", "urn:y", host="carla"), {}).alive()  # the helper survives
+    b.close()
+    broken = backend(env={"R7S_FAKE_FATAL": "1"})
+    with pytest.raises(BackendError, match="no JACK"):
+        broken.start(InstanceSpec("z", "urn:z", host="carla"), {})
+
+
+def test_windows_and_a_user_close():
+    woke = []
+    b = backend()
+    b.on_change = lambda: woke.append(1)
+    a = b.start(InstanceSpec("a", "urn:a", host="carla"), {})
+    a.set_window(True)
+    assert a.window and wait_for(lambda: woke)
+    assert a.take_events() == []  # it opened because r7s asked: not news
+    a.set_param("_close_window", 0)  # the fake's hook: the user clicks ×
+    assert wait_for(lambda: not a.window)
+    assert a.take_events() == [{"kind": "window", "open": False, "by": "user"}]
+    b.close()
+
+
+def test_a_dead_shared_helper_takes_every_plugin_and_the_next_start_respawns():
+    b = backend()
+    a = b.start(InstanceSpec("a", "urn:a", host="carla"), {})
+    c = b.start(InstanceSpec("c", "urn:c", host="carla"), {})
+    old = a.pid
+    a.helper.proc.kill()
+    assert wait_for(lambda: not a.alive() and not c.alive())
+    assert a.exit_code() is not None
+    a2 = b.start(InstanceSpec("a", "urn:a", host="carla"), {})
+    assert a2.alive() and a2.pid != old
+    assert any("noise from Carla" in line for line in a2.output_tail())
+    b.close()
+
+
+def test_bundles_go_on_the_helpers_lv2_path(tmp_path):
+    b = CarlaBackend("carla", "perPlugin", ["/lv2"], bundles=[str(tmp_path / "x.lv2")], command=FAKE)
+    inst = b.start(InstanceSpec("a", "urn:a", host="carla", bundle=str(tmp_path / "own" / "y.lv2")), {})
+    env = b._helper_env(inst.spec)["LV2_PATH"].split(":")
+    assert env == [str(tmp_path / "own"), str(tmp_path), "/lv2"]
+    inst.stop()
+
+
+def test_display_never_and_always():
+    assert not CarlaBackend("c", "shared", [], display="never", command=FAKE, env={"DISPLAY": ":0"}).can_show_windows()
+    assert CarlaBackend("c", "shared", [], command=FAKE, env={"DISPLAY": ":0"}).can_show_windows()
+    b = CarlaBackend("c", "shared", [], display="always", command=FAKE, env={})
+    assert not b.can_show_windows() and any("display: always" in p for p in b.problems())
+
+
+# --- port names and validation ------------------------------------------------
+
+WORLD = PluginWorld.load([LV2_DIR], cache_dir=False)
+CARLA_HOST = "apiVersion: r7s/v1\nkind: PluginHost\nmetadata: {name: carla}\nspec: {driver: carla}\n---\n"
+
+
+def test_carla_port_names():
+    synth = WORLD.get("urn:r7s:test:synth")
+    names = {p.symbol: jack_port_name("carla", synth, p) for p in synth.ports}
+    assert names["midi_in"] == "events-in" and names["out_l"] == "Out L"
+    assert {p.symbol: jack_port_name("jalv", synth, p) for p in synth.ports}["midi_in"] == "midi_in"
+
+
+def test_carla_hosts_load_lv2_with_windows_and_presets():
+    text = CARLA_HOST + rig(plugins="- {id: amp, lv2: urn:r7s:test:amp, host: carla, ui: true, preset: Crunch}")
+    r = parse(text)
+    assert [d for d in validate_structure(r) if d.severity != "info"] == []
+    vst = CARLA_HOST + rig(plugins="- {id: v, vst3: /usr/lib/vst3/X.vst3, host: carla}")
+    assert any("can't load vst3" in d.message for d in validate_structure(parse(vst)))
+
+
+def test_ui_on_a_plugin_without_a_window_warns_on_carla():
+    r = parse(CARLA_HOST + rig(plugins="- {id: s, lv2: urn:r7s:test:synth, host: carla, ui: true}"))
+    ws = [d.message for d in validate_environment(r, WORLD) if d.severity == "warning"]
+    assert any("has no native window" in m for m in ws)
+
+
+def test_colliding_port_names_are_rejected_on_carla(monkeypatch):
+    synth = WORLD.get("urn:r7s:test:synth")
+    out_r = synth.port("out_r")
+    monkeypatch.setattr(out_r, "name", "Out L")
+    r = parse(CARLA_HOST + rig(plugins="- {id: s, lv2: urn:r7s:test:synth, host: carla}"))
+    errs = [d.message for d in validate_environment(r, WORLD) if d.severity == "error"]
+    assert any("would both be named 'Out L' in Carla" in m for m in errs)
+    # the same plugin is fine on jalv, which names ports by symbol
+    r = parse(rig(plugins="- {id: s, lv2: urn:r7s:test:synth}"))
+    assert [d for d in validate_environment(r, WORLD) if d.severity == "error"] == []

@@ -36,8 +36,9 @@ PRIORITY_NAMES = {v: k for k, v in PRIORITIES.items()}
 # Default priority per reason; anything else is info.
 REASON_PRIORITY = {
     **dict.fromkeys(["Crashed", "StartFailed", "ConnectFailed", "DisconnectFailed", "ParameterFailed",
-                     "Error", "JackLost", "JackUnavailable", "UiUnavailable"], 3),
-    **dict.fromkeys(["Xrun", "CcUnmapped", "HostProblem", "DeviceDisconnected", "ApplyRejected"], 4),
+                     "Error", "JackLost", "JackUnavailable", "UiUnavailable",
+                     "HostCrashed"], 3),
+    **dict.fromkeys(["Xrun", "CcUnmapped", "HostProblem", "NoDisplay", "WindowFailed", "PluginError", "DeviceDisconnected", "ApplyRejected"], 4),
     **dict.fromkeys(["Applied", "Deleted", "RigActivated", "RigDeactivated", "DeviceConnected",
                      "SampleRateChanged", "Started", "Stopping", "UiListening",
                      "HostChanged"], 5),

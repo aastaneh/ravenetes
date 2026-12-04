@@ -64,7 +64,7 @@ def _register_logs(main: click.Group) -> None:
     @click.option("-u", "--unit", help="plugin, plugin/amp, connection, device/scarlett, rig/NAME, r7sd, jack …")
     @click.option("-p", "--priority", help="Show this priority and more severe: err, warning, notice, info, debug.")
     @click.option("-t", "--type", "type_",
-                  type=click.Choice(["xrun", "plugin", "connection", "device", "midi", "reconciler", "system"]))
+                  type=click.Choice(["xrun", "plugin", "connection", "device", "midi", "host", "reconciler", "system"]))
     @click.option("--rig", help="Only events recorded while this rig was active.")
     @click.option("-n", "--lines", type=int, help="Show the last N events (default 50 without --since).")
     @click.option("-o", "--output", type=click.Choice(["text", "json"]), default="text", show_default=True)
@@ -200,6 +200,32 @@ def check_jalv(configured: str | None) -> Check:
                  "build the patched jalv: third_party/jalv/build.sh")
 
 
+def check_carla(socket: str | None) -> list[Check]:
+    """Carla is optional: a problem only if the daemon has a Carla host."""
+    from .backend.carla import BINDINGS, INSTALL_HINT, LIBRARY  # noqa: PLC0415
+
+    uses = False
+    try:
+        code, st = Client(socket, timeout=2).get("/v1/status")
+        uses = code == 200 and any(h.get("driver") == "carla" for h in (st.get("hosts") or {}).values())
+    except (DaemonUnavailable, OSError, ValueError):
+        pass
+    missing = [str(f) for f in (LIBRARY, BINDINGS) if not f.is_file()]
+    if missing:
+        if uses:
+            return [Check("carla", "fail", f"a PluginHost uses driver: carla, but {', '.join(missing)} is missing",
+                          INSTALL_HINT)]
+        return [Check("carla", "info", "not installed (only needed for a driver: carla PluginHost)", INSTALL_HINT)]
+    out = [Check("carla", "ok", f"engine library at {LIBRARY}" + (" (in use)" if uses else ""))]
+    rc, _ = _run(["/usr/bin/python3", "-c", "import PyQt5.QtWidgets"], 10)
+    if rc == 0:
+        out.append(Check("system Qt", "ok", "python3-pyqt5 (for the plugin window tray)"))
+    else:
+        out.append(Check("system Qt", "warn", "python3-pyqt5 not importable by /usr/bin/python3",
+                         "sudo apt install python3-pyqt5 (needed for the tray)"))
+    return out
+
+
 def check_plugins() -> Check:
     from .config import resolve_plugin_paths  # noqa: PLC0415
     from .lv2.world import PluginWorld  # noqa: PLC0415
@@ -329,6 +355,7 @@ def _register_check(main: click.Group) -> None:
         checks += check_pipewire()
         checks.append(check_jack())
         checks.append(check_jalv(None))
+        checks += check_carla(socket)
         checks.append(check_plugins())
         checks += check_midi()
         checks += check_realtime()

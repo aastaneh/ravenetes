@@ -250,7 +250,7 @@ def test_host_lookup_order_picks_the_driver_that_checks_formats():
 
 
 def test_unimplemented_drivers_are_rejected():
-    for driver in ("carla", "mod-host"):
+    for driver in ("mod-host",):
         ds = t1(host("x", f"{{driver: {driver}}}"))
         assert f"the {driver} driver isn't implemented yet; use driver: jalv" in msgs(ds)
 

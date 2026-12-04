@@ -15,7 +15,9 @@ the jalv driver. The carla and mod-host drivers are accepted by the schema
 but rejected by validation until they exist, and the parts of the design
 that only apply to them (shared-process crashes, `NoDisplay`, `HostStarted`)
 come with those drivers. The Carla spike passed on 2026-12-04 (see Execution
-modes); the Carla driver is next, then the desktop tray and window API.
+modes). The Carla driver is implemented for LV2 plugins (2026-12-04);
+VST2/VST3 on Carla need plugin metadata r7s doesn't read yet. Next: the
+desktop tray and window API.
 
 ## Motivation
 
@@ -251,7 +253,7 @@ checks each plugin against its host's driver.
 | Driver | Process model | Formats | Native UI | Presets | Status |
 |---|---|---|---|---|---|
 | `jalv` | one process per plugin | LV2 | no (see Execution modes) | yes | implemented |
-| `carla` | shared or per plugin (`process:`) | LV2, VST2, VST3 (CLAP needs a newer Carla than Ubuntu's 2.5.10) | yes | yes, as Carla programs | planned; spike passed |
+| `carla` | shared or per plugin (`process:`) | LV2 now; VST2/VST3 later (CLAP needs a newer Carla than Ubuntu's 2.5.10) | yes | yes, as Carla programs | implemented (LV2) |
 | `mod-host` | one shared process | LV2 | no | to be decided | planned |
 
 **Driver interface** (`r7s.backend`), the r7s equivalent of the CRI:
@@ -971,8 +973,8 @@ YAML.
   Ubuntu 26.04 ships Carla 2.5.10. `python3-pyqt5` is already a dependency
   of `carla`; it's listed so the tray's requirement is explicit. Both pull
   in Qt5, so headless machines without a Carla host shouldn't need them.
-  The README gets these instructions when the Carla driver lands, and
-  `system-check` checks both whenever a Carla PluginHost is applied.
+  The README's install section has these instructions. `system-check`
+  reports both, and fails if a Carla PluginHost is in use without Carla.
 - Architecture-agnostic: x86_64, ARM64, ARM32, anywhere Linux + JACK runs.
 
 ## AI-assisted authoring

@@ -26,6 +26,8 @@ class InstanceSpec:
     # the file fully); a #fragment preset is applied over stdin after launch.
     preset_path: str | None = None
     preset_uri: str | None = None
+    # Hosts that load presets by name (Carla lists LV2 presets as programs).
+    preset_label: str | None = None
 
     @property
     def client(self) -> str:

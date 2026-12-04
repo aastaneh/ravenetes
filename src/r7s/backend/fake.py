@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ..hosts import DRIVERS, jack_port_name
 from ..jackgraph import FakeGraph
 from ..lv2.world import PluginWorld
 from .base import BackendError, InstanceSpec
@@ -18,16 +19,26 @@ class FakeInstance:
         self.params = dict(params)
         self.sets: list[tuple[str, float]] = []
         self._rc: int | None = None
-        FakeInstance._next_pid += 1
-        self._pid = FakeInstance._next_pid
+        self.shared = backend.shared  # all instances share one "process"
+        if backend.shared:
+            self._pid = backend.shared_pid
+        else:
+            FakeInstance._next_pid += 1
+            self._pid = FakeInstance._next_pid
         plugin = backend.world.get(spec.uri)
         ports = {}
         if plugin is not None:
             for p in plugin.ports:
+                name = jack_port_name(backend.driver, plugin, p)
                 if p.type in ("audio", "cv"):
-                    ports[p.symbol] = "audio"
+                    ports[name] = "audio"
                 elif p.type == "midi":
-                    ports[p.symbol] = "midi"
+                    ports[name] = "midi"
+        # Windows, like Carla: only if the driver has them and the plugin has a UI.
+        self.has_window = DRIVERS[backend.driver].ui and bool(plugin and plugin.has_ui)
+        self.window = False
+        self.window_calls: list[bool] = []
+        self.events: list[dict] = []
         backend.graph.add_client(spec.client, ports)
 
     @property
@@ -46,6 +57,20 @@ class FakeInstance:
         self.params[symbol] = value
         self.sets.append((symbol, value))
 
+    def set_window(self, open_: bool) -> None:
+        if not self.has_window:
+            raise BackendError(f"{self.spec.client} has no native window")
+        self.window = open_
+        self.window_calls.append(open_)
+
+    def user_closes_window(self) -> None:
+        self.window = False
+        self.events.append({"kind": "window", "open": False, "by": "user"})
+
+    def take_events(self) -> list[dict]:
+        out, self.events = self.events, []
+        return out
+
     def crash(self, rc: int = -11) -> None:
         self._rc = rc
         self.backend.graph.remove_client(self.spec.client)
@@ -63,9 +88,14 @@ class FakeInstance:
 class FakeBackend:
     name = "fake"
 
-    def __init__(self, world: PluginWorld, graph: FakeGraph):
+    def __init__(self, world: PluginWorld, graph: FakeGraph, driver: str = "jalv", shared: bool = False):
         self.world = world
         self.graph = graph
+        self.driver = driver
+        self.shared = shared
+        self.shared_pid = 50000
+        self.display_ok = True
+        self.closed = 0
         self.instances: list[FakeInstance] = []
         self.stopped: list[str] = []
         self.fail_start: set[str] = set()
@@ -79,6 +109,18 @@ class FakeBackend:
 
     def problems(self) -> list[str]:
         return []
+
+    def can_show_windows(self) -> bool:
+        return self.display_ok
+
+    def close(self) -> None:
+        self.closed += 1
+
+    def crash_shared(self, rc: int = -11) -> None:
+        """The shared process died: every instance goes with it."""
+        for inst in self.instances:
+            if inst.alive():
+                inst.crash(rc)
 
     def info(self) -> dict:
         return {"backend": self.name}

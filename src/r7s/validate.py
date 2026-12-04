@@ -20,7 +20,7 @@ from .endpoints import EndpointError, parse_device_port, parse_endpoint
 from .loader import Loaded, LoadResult
 from .lv2.model import Plugin, Port
 from .lv2.world import PluginWorld
-from .hosts import DRIVERS, default_host, host_for, host_specs
+from .hosts import DRIVERS, default_host, host_for, host_specs, jack_port_name
 from .schema import BUILTIN_HOST, Display, ParamMapping, PluginHostSpec, Rig, param_initial
 
 SECTIONS = ("audio", "midi")
@@ -209,12 +209,12 @@ def _check_host_support(r: Loaded, p, name: str, hosts: HostNames, path) -> list
     if p.format not in caps.formats:
         loads = ", ".join(sorted(caps.formats))
         out.append(r.diag("error", f"{via} can't load {p.format} plugins, only {loads}; pick another host "
-                          "with 'host:' (Carla, for VST3 and CLAP, isn't implemented yet)", (*path, p.format)))
+                          "with 'host:' (no driver loads VST3 or CLAP yet)", (*path, p.format)))
     if p.preset and not caps.presets:
         out.append(r.diag("error", f"{via} can't load presets", (*path, "preset")))
     if p.ui and not caps.ui and spec.display != Display.never:
         out.append(r.diag("warning", f"{via} can't show plugin windows, so this plugin runs headless "
-                          "(native windows are planned with the Carla driver)", (*path, "ui")))
+                          "(a PluginHost with driver: carla can)", (*path, "ui")))
     return out
 
 
@@ -264,12 +264,21 @@ def resolve_bundle(r: Loaded, bundle: str) -> Path:
     return (r.base_dir / os.path.expanduser(bundle)).resolve()
 
 
-def validate_environment(result: LoadResult, world: PluginWorld) -> list[Diagnostic]:
-    """Tier 2 plugin checks. Hardware is checked by validate_hardware."""
+def validate_environment(result: LoadResult, world: PluginWorld, context: LoadResult | None = None) -> list[Diagnostic]:
+    """Tier 2 plugin checks. Hardware is checked by validate_hardware.
+    `context` (the store merged with the input) is where hosts and Config
+    are looked up, so a rig can use a PluginHost applied earlier."""
+    ctx = context or result
+    specs, default = host_specs(ctx), default_host(ctx)
     out: list[Diagnostic] = []
     for r in result.of_kind("Rig"):
-        out.extend(_check_rig_env(r, world))
+        out.extend(_check_rig_env(r, world, lambda p, rig=r.resource: _driver(specs, host_for(p, rig.spec, default))))
     return out
+
+
+def _driver(specs: dict[str, PluginHostSpec], host: str) -> str | None:
+    spec = specs.get(host)
+    return spec.driver if spec else None
 
 
 def used_device_sides(resources: LoadResult) -> dict[str, set[str]]:
@@ -341,7 +350,7 @@ def _d(r: Loaded, sev: str, msg: str, path) -> Diagnostic:
     return r.diag(sev, msg, path, tier=2)
 
 
-def _check_rig_env(r: Loaded, world: PluginWorld) -> list[Diagnostic]:
+def _check_rig_env(r: Loaded, world: PluginWorld, driver_of=lambda p: None) -> list[Diagnostic]:
     rig: Rig = r.resource
     out: list[Diagnostic] = []
     resolved: dict[str, Plugin] = {}
@@ -371,13 +380,21 @@ def _check_rig_env(r: Loaded, world: PluginWorld) -> list[Diagnostic]:
             )
             continue
         resolved[p.id] = plugin
+        driver = driver_of(p)
+        if p.ui and not plugin.has_ui and driver is not None and DRIVERS[driver].ui:
+            out.append(_d(r, "warning", f"{plugin.name} has no native window; ui: true does nothing", (*path, "ui")))
+        if driver == "carla":
+            out.extend(_check_carla_ports(r, plugin, path))
         if p.preset:
             preset, why = world.find_preset(p.lv2, p.preset)
             if preset is None:
                 out.append(_d(r, "error", why, (*path, "preset")))
             elif preset.error:
                 out.append(_d(r, "error", f"preset {p.preset!r} can't be read: {preset.error}", (*path, "preset")))
-            elif preset.path is None and not PRESET_URI_RE.match(preset.uri):
+            elif driver == "carla" and not preset.label:
+                out.append(_d(r, "error", f"preset {p.preset!r} has no label, and Carla loads presets by name",
+                              (*path, "preset")))
+            elif driver == "jalv" and preset.path is None and not PRESET_URI_RE.match(preset.uri):
                 out.append(_d(r, "error", f"preset URI {preset.uri!r} has characters jalv's console can't take",
                               (*path, "preset")))
         for sym, v in p.parameters.items():
@@ -419,6 +436,22 @@ def _check_rig_env(r: Loaded, world: PluginWorld) -> list[Diagnostic]:
                         _d(r, "error",
                            f"'{field}' needs an {direction}; {ep.node}:{port.symbol} is an {port.direction}", fpath)
                     )
+    return out
+
+
+def _check_carla_ports(r: Loaded, plugin: Plugin, path) -> list[Diagnostic]:
+    """Carla names JACK ports by port name, not symbol: two ports with the
+    same name couldn't both be wired."""
+    seen: dict[str, str] = {}
+    out = []
+    for q in plugin.ports:
+        if q.type not in ("audio", "cv", "midi"):
+            continue
+        name = jack_port_name("carla", plugin, q)
+        if name in seen:
+            out.append(_d(r, "error", f"{plugin.name}'s ports {seen[name]!r} and {q.symbol!r} would both be "
+                          f"named {name!r} in Carla; run it on a jalv host", path))
+        seen.setdefault(name, q.symbol)
     return out
 
 

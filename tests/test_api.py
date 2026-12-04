@@ -185,9 +185,9 @@ def test_plugin_hosts_are_resources_and_guarded_while_used(env):
     assert code == 200 and d["status"]["plugins"] == ["amp"] and d["status"]["driver"] == "jalv"
     code, resp = api.delete([{"kind": "host", "name": "dev"}])
     assert code == 422 and "dangling" in resp["error"]
-    api.apply({"documents": docs(host.replace("{driver: jalv}", "{driver: jalv, display: never}"))})
+    api.apply({"documents": docs(host.replace("{driver: jalv}", "{driver: jalv, jalv: {path: /opt/jalv}}"))})
     h.sync()
     reasons = [e["reason"] for e in api.get("host", "dev")[1]["events"]]
     assert reasons == ["Applied", "Applied", "HostChanged"]
-    code, resp = api.apply({"documents": docs(host.replace("{driver: jalv}", "{driver: carla}"))})
-    assert code == 422 and any("carla driver isn't implemented" in d["message"] for d in resp["diagnostics"])
+    code, resp = api.apply({"documents": docs(host.replace("{driver: jalv}", "{driver: mod-host}"))})
+    assert code == 422 and any("mod-host driver isn't implemented" in d["message"] for d in resp["diagnostics"])
