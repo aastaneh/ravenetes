@@ -16,8 +16,8 @@ but rejected by validation until they exist, and the parts of the design
 that only apply to them (shared-process crashes, `NoDisplay`, `HostStarted`)
 come with those drivers. The Carla spike passed on 2026-12-04 (see Execution
 modes). The Carla driver is implemented for LV2 plugins (2026-12-04);
-VST2/VST3 on Carla need plugin metadata r7s doesn't read yet. Next: the
-desktop tray and window API.
+VST2/VST3 on Carla need plugin metadata r7s doesn't read yet. The desktop
+tray and window API (`r7sctl tray`, `r7sctl window`) followed the same day.
 
 ## Motivation
 

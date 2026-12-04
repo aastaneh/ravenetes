@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 
 from .backend.base import Backend, BackendError, Instance, InstanceSpec
 from .desired import Desired, cc_routes, compute_desired
-from .hosts import host_specs
+from .hosts import DRIVERS, host_specs
 from .hw.inventory import Hardware
 from .hw.pipewire import PipeWireError
 from .jackgraph import Edge, Graph, GraphError
@@ -53,6 +53,18 @@ class Managed:
     live: dict[str, float]  # last values sent from any source
     started_at: float
     window: bool = False  # window state r7s last enforced (a user's close doesn't change it)
+
+
+@dataclass
+class WindowRequest:
+    """Open or close a plugin's window on behalf of the tray or r7sctl.
+    Served on the reconciler thread; the caller waits on `done`."""
+
+    plugin: str
+    open: bool
+    source: str
+    done: threading.Event = field(default_factory=threading.Event)
+    result: tuple[int, dict] = (500, {"error": "not served"})
 
 
 @dataclass
@@ -103,6 +115,7 @@ class Reconciler:
         self._host_errors: dict[str, str] = {}  # hosts whose backend couldn't be made
         self._stored_hosts: set[str] = set()
         self._no_display: set[str] = set()  # hosts already told there's no graphical session
+        self._window_requests: list[WindowRequest] = []
         self.world: PluginWorld | None = None
         self._world_rev = -1
         self.hw: Hardware | None = None
@@ -276,6 +289,7 @@ class Reconciler:
             self._world_rev = self.store.revision
 
         if not self._ensure_graph():
+            self._serve_window_requests(None)
             self._publish(resources, None, {}, set(), revision)
             return
         graph = self.graph
@@ -372,6 +386,8 @@ class Reconciler:
         for pid, m in self.managed.items():
             self._sync_window(pid, m, desired.plugins.get(pid))
 
+        self._serve_window_requests(desired)
+
         # 5. connections
         ports = graph.ports()
         present = graph.connections()
@@ -414,6 +430,69 @@ class Reconciler:
             self.cc_router.update(routes)
 
         self._publish(resources, desired, graph.ports(), graph.connections(), revision)
+
+    def request_window(self, plugin: str, open_: bool, source: str, timeout: float = 10.0) -> tuple[int, dict]:
+        """Called from API threads. Live state only: the YAML and what the
+        spec enforces don't change, like a knob turned by hand."""
+        req = WindowRequest(plugin, open_, source)
+        with self.lock:
+            self._window_requests.append(req)
+        self.poke()
+        if not req.done.wait(timeout):
+            return 504, {"error": "r7sd didn't get to the request in time"}
+        return req.result
+
+    def _serve_window_requests(self, desired: Desired | None) -> None:
+        with self.lock:
+            reqs, self._window_requests = self._window_requests, []
+        for req in reqs:
+            try:
+                req.result = self._window_request(req, desired)
+            except Exception as e:  # never leave a caller waiting
+                log.exception("window request failed")
+                req.result = (500, {"error": str(e)})
+            req.done.set()
+
+    def _window_request(self, req: WindowRequest, desired: Desired | None) -> tuple[int, dict]:
+        if desired is None:
+            return 503, {"error": f"JACK is unavailable: {self.graph_error}"}
+        want = desired.plugins.get(req.plugin)
+        if want is None:
+            rig = f"Rig/{desired.rig}" if desired.rig else "no active rig"
+            return 404, {"error": f"no plugin {req.plugin!r} in the active rig ({rig})"}
+        m = self.managed.get(req.plugin)
+        if m is None:
+            return 409, {"error": f"{req.plugin} isn't running"}
+        state, note = self._window_state(want, m)
+        if state == "unsupported":
+            return 409, {"error": f"{req.plugin}: {note}"}
+        if (state == "open") == req.open:
+            return 200, {"plugin": req.plugin, "window": state, "changed": False}
+        try:
+            m.instance.set_window(req.open)
+        except BackendError as e:
+            self.event("plugin", "WindowFailed", f"plugin/{req.plugin}", str(e))
+            return 500, {"error": str(e)}
+        verb = "opened" if req.open else "closed"
+        self.event("plugin", "WindowOpened" if req.open else "WindowClosed", f"plugin/{req.plugin}",
+                   f"window {verb} from {req.source}", by=req.source)
+        return 200, {"plugin": req.plugin, "window": "open" if req.open else "closed", "changed": True}
+
+    def _window_state(self, want, m: Managed) -> tuple[str, str | None]:
+        """("open" | "closed" | "unsupported", why it's unsupported)."""
+        host = self._host_specs.get(m.spec.host)
+        if host is None or not DRIVERS[host.driver].ui:
+            driver = host.driver if host else "?"
+            return "unsupported", f"host {m.spec.host} ({driver}) can't show plugin windows"
+        if host.display.value == "never":
+            return "unsupported", f"host {m.spec.host} has display: never"
+        if not want.windows_possible or not getattr(m.instance, "has_window", False):
+            name = want.plugin.name if want.plugin else m.spec.id
+            return "unsupported", f"{name} has no native window"
+        backend = self.backends.get(m.spec.host)
+        if backend is not None and not getattr(backend, "can_show_windows", lambda: True)():
+            return "unsupported", "r7sd can't reach a graphical session ($DISPLAY/$WAYLAND_DISPLAY)"
+        return ("open" if getattr(m.instance, "window", False) else "closed"), None
 
     def _sync_window(self, pid: str, m: Managed, want) -> None:
         inst = m.instance
@@ -552,10 +631,9 @@ class Reconciler:
                              if p.type in ("audio", "midi", "cv"))
                     st.update(state="Running" if up else "Starting", pid=m.instance.pid,
                               uptime=round(now - m.started_at, 1))
-                    if want.windows_possible and getattr(m.instance, "has_window", False):
-                        st["window"] = "open" if getattr(m.instance, "window", False) else "closed"
-                    else:
-                        st["window"] = "unsupported"
+                    st["window"], note = self._window_state(want, m)
+                    if note:
+                        st["windowNote"] = note
                     ready &= up
                 else:
                     ready = False

@@ -466,3 +466,45 @@ def test_replacing_or_removing_a_host_closes_its_backend(h):
     h.put(CARLA.replace("display: auto", "display: auto, carla: {process: perPlugin}"))
     h.sync()
     assert h.backends["carla"].closed == 1
+
+
+def _request(h, plugin, open_, source="test"):
+    """Serve a window request the way the API does: from another thread."""
+    import threading
+    out = {}
+    t = threading.Thread(target=lambda: out.update(r=h.r.request_window(plugin, open_, source, timeout=5)))
+    t.start()
+    while not h.r._window_requests and t.is_alive():
+        pass
+    h.sync(1)
+    t.join(5)
+    return out["r"]
+
+
+def test_window_requests_are_live_only(h):
+    h.put(DEVICE + "---" + CARLA + "---" + carla_rig(ui="false"))
+    h.sync()
+    amp = h.backends["carla"].latest("amp")
+    assert _request(h, "amp", True, "tray") == (200, {"plugin": "amp", "window": "open", "changed": True})
+    assert amp.window and ("WindowOpened", "tray") in window_events(h)
+    assert _request(h, "amp", True)[1]["changed"] is False
+    h.sync(3)
+    assert amp.window  # the spec says ui: false, but a request is like a knob: it sticks
+    assert _request(h, "amp", False)[0] == 200 and not amp.window
+    # an apply that changes ui still applies, as with any spec change
+    h.put(carla_rig(ui="true"))
+    h.sync()
+    assert amp.window and h.backends["carla"].latest("amp") is amp
+
+
+def test_window_requests_that_cant_be_served(h):
+    h.put(DEVICE + "---" + CARLA + "---" + carla_rig().replace(", host: carla}]", "}]"))  # syn on jalv
+    h.sync()
+    code, resp = _request(h, "syn", True)
+    assert code == 409 and "host jalv (jalv) can't show plugin windows" in resp["error"]
+    assert h.rig_status()["plugins"]["syn"]["windowNote"] == "host jalv (jalv) can't show plugin windows"
+    assert _request(h, "nope", True)[0] == 404
+    h.put(CARLA.replace("display: auto", "display: never"))
+    h.sync()
+    code, resp = _request(h, "amp", True)
+    assert code == 409 and "display: never" in resp["error"]

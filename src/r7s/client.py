@@ -1,12 +1,24 @@
-"""Client for the r7sd API over its Unix socket."""
+"""Client for the r7sd API over its Unix socket.
+
+Standard library only: the tray imports this under the system's Python,
+which can't see r7s's own dependencies.
+"""
 
 from __future__ import annotations
 
 import http.client
 import json
+import os
 import socket
 
-from .daemon import default_socket
+
+def default_socket() -> str:
+    if (env := os.environ.get("R7S_SOCKET")):
+        return env
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime:
+        return os.path.join(runtime, "r7s.sock")
+    return f"/tmp/r7s-{os.getuid()}.sock"
 
 
 class DaemonUnavailable(Exception):

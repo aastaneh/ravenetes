@@ -206,6 +206,13 @@ class Api:
         }
         return 200, st
 
+    def window(self, plugin: str, body: dict) -> tuple[int, dict]:
+        """Open or close a plugin's window. Live only: nothing is stored."""
+        if not isinstance(body.get("open"), bool):
+            return 400, {"error": "body needs 'open': true or false"}
+        source = str(body.get("source") or "the API")[:40]
+        return self.reconciler.request_window(plugin, body["open"], source)
+
     def events(self, since: float = 0.0) -> tuple[int, dict]:
         return 200, {"events": [e.to_dict() for e in self.reconciler.events if e.time > since],
                      "backend": self.reconciler.log.backend}

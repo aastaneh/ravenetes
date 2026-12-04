@@ -21,6 +21,7 @@ from . import __version__
 from .api import Api, dumps
 from .backend.base import Backend, BackendError
 from .backend.carla import CarlaBackend
+from .client import default_socket
 from .backend.jalv import JalvBackend, clear_work_tree
 from .config import resolve_plugin_paths
 from .hw import inventory
@@ -37,15 +38,6 @@ from .store import Store, default_state_dir
 from .validate import rig_bundles
 
 log = logging.getLogger("r7sd")
-
-
-def default_socket() -> str:
-    if (env := os.environ.get("R7S_SOCKET")):
-        return env
-    runtime = os.environ.get("XDG_RUNTIME_DIR")
-    if runtime:
-        return os.path.join(runtime, "r7s.sock")
-    return f"/tmp/r7s-{os.getuid()}.sock"
 
 
 # --- HTTP over a Unix socket ------------------------------------------------
@@ -102,6 +94,8 @@ def make_handler(api: Api):
                 if method == "POST" and parts == ["delete"]:
                     b = self._body()
                     return self._send(*api.delete(b.get("refs") or [], bool(b.get("dryRun"))))
+                if method == "POST" and len(parts) == 3 and parts[0] == "plugins" and parts[2] == "window":
+                    return self._send(*api.window(parts[1], self._body()))
                 if method == "GET" and len(parts) == 2 and parts[0] == "snapshot":
                     return self._send(*api.snapshot(parts[1]))
                 return self._send(404, {"error": f"no route for {method} {url.path}"})

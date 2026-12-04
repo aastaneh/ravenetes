@@ -76,6 +76,7 @@ spec:
 - [Writing rigs](#writing-rigs)
 - [Day-to-day commands](#day-to-day-commands)
 - [Web UI](#web-ui)
+- [Plugin window tray](#plugin-window-tray)
 - [Logs and troubleshooting](#logs-and-troubleshooting)
 - [Running on a Raspberry Pi](#running-on-a-raspberry-pi)
 - [Limitations](#limitations)
@@ -126,7 +127,7 @@ sudo apt install carla python3-pyqt5   # Carla's engine, and the system Qt
 ```
 
 `python3-pyqt5` is the system's Qt for Python. It comes with `carla`
-anyway; it's listed because the plugin-window tray (planned) uses it.
+anyway; it's listed because the [plugin window tray](#plugin-window-tray) uses it.
 Ubuntu 26.04 ships Carla 2.5.10, which loads LV2 plugins in r7s today.
 
 ### 3. r7s itself
@@ -438,9 +439,13 @@ To give a plugin its window, run it on a Carla host and set `ui: true`:
       ui: true                  # open its window when it starts
 ```
 
-`ui: true` means "open the window at start". Close it whenever you like:
-r7s doesn't reopen it until an apply changes `ui` (or `display`), or the
-plugin restarts. Both are applied live, without restarting the plugin.
+`ui: true` means "open the window at start". Any plugin on a Carla host
+that has a native UI can have its window opened or closed later, from the
+[tray](#plugin-window-tray) or with `r7sctl window open|close NAME`; that's
+live only, like turning a knob, and your YAML doesn't change. A window you
+close stays closed until you reopen it, an apply changes `ui` (or
+`display`), or the plugin restarts. `ui` and `display` changes are applied
+without restarting the plugin.
 Rigs still name ports by their LV2 symbols on Carla hosts; r7s translates
 them to Carla's port names. With `process: shared`, a crash of the Carla
 process restarts all of its plugins together (one `HostCrashed` event).
@@ -490,6 +495,8 @@ reconcile semantics and why each choice was made, is in
 | `r7sctl delete rig NAME` / `delete -f FILE` | remove (refused if something still refers to it) |
 | `r7sctl status` | daemon, JACK, plugin hosts and web UI at a glance |
 | `r7sctl ui [--open]` | the web UI's address |
+| `r7sctl window list` / `window open\|close NAME` | plugin windows (Carla hosts); live only |
+| `r7sctl tray` | the plugin window tray icon |
 | `r7sctl logs [-f] [-p err] [-u plugin/NAME]` | the event log |
 | `r7sctl system-check` | is everything installed and working? |
 | `r7sctl validate [--live] -f FILE…` | check without applying; `--live` also checks plugins and hardware |
@@ -517,6 +524,33 @@ To view a headless Pi from your laptop:
 ```bash
 ssh -L 7377:localhost:7377 pi      # then open http://localhost:7377
 ```
+
+---
+
+## Plugin window tray
+
+For plugins on a [Carla host](#pluginhost-optional-how-plugins-run), a tray
+icon gets their windows back after you close them:
+
+```bash
+r7sctl tray                        # runs in the foreground
+```
+
+- **The icon** shows the active rig's health: green Ready, yellow
+  Progressing, red Degraded, grey when there's no active rig or r7sd isn't
+  running. Hover for the rig's name and xrun count.
+- **The menu** lists the active rig's plugins. A checkmark means the window
+  is open; click to open or close it. Plugins that can't have a window are
+  greyed out with the reason (`headless: jalv`, `no window`). There's also
+  **Open web UI**.
+- **It only opens and closes windows.** Nothing in the tray changes your
+  rig or your YAML; that stays in `apply`.
+
+It needs the system's Qt for Python (`sudo apt install python3-pyqt5`) and
+runs under `/usr/bin/python3`. It works with the classic X11 tray (i3bar,
+XFCE) and the newer D-Bus one (KDE, GNOME with the AppIndicator extension).
+To start it with your session, add `exec --no-startup-id r7sctl tray` to
+your i3 config, or an autostart entry on other desktops.
 
 ---
 
@@ -567,9 +601,7 @@ r7s is architecture-independent (Python, plus a jalv you build on the Pi).
 
 - **Plugin windows need Carla.** On jalv hosts plugins run headless: jalv
   can't show a plugin's own GUI and still take live parameter changes. Run
-  the plugin on a `driver: carla` PluginHost instead. There's no way yet to
-  reopen a window you closed short of toggling `ui`; a tray icon for that
-  is planned.
+  the plugin on a `driver: carla` PluginHost instead.
 - **LV2 only.** VST3/CLAP are reserved in the schema; see the roadmap.
 - **PipeWire for hardware.** Under plain jackd, plugins and plugin-to-plugin
   cables work, but hardware connections can't be resolved.
@@ -585,8 +617,6 @@ Planned or under consideration, roughly in priority order:
 
 - **Rig banks and Program Change:** switch rigs (or parameter "Scenes"
   within a rig) from a foot controller's program changes.
-- **Plugin window tray:** a system tray icon listing the active rig's
-  plugins, to open and close their windows (plus `r7sctl window`).
 - **VST2/VST3 on the Carla driver,** and CLAP with a newer Carla.
 - **mod-host driver:** a single-process headless engine for small
   devices.
