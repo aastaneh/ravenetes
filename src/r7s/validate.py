@@ -208,8 +208,9 @@ def _check_host_support(r: Loaded, p, name: str, hosts: HostNames, path) -> list
     via = f"host {name!r} ({spec.driver})" if name != spec.driver else f"the {name} host"
     if p.format not in caps.formats:
         loads = ", ".join(sorted(caps.formats))
+        hint = "a PluginHost with driver: carla can" if p.format == "vst3" else "no driver loads CLAP yet"
         out.append(r.diag("error", f"{via} can't load {p.format} plugins, only {loads}; pick another host "
-                          "with 'host:' (no driver loads VST3 or CLAP yet)", (*path, p.format)))
+                          f"with 'host:' ({hint})", (*path, p.format)))
     if p.preset and not caps.presets:
         out.append(r.diag("error", f"{via} can't load presets", (*path, "preset")))
     if p.ui and not caps.ui and spec.display != Display.never:
@@ -357,6 +358,21 @@ def _check_rig_env(r: Loaded, world: PluginWorld, driver_of=lambda p: None) -> l
 
     for i, p in enumerate(rig.spec.plugins):
         path = ("spec", "plugins", i)
+        if p.format == "vst3":
+            driver = driver_of(p)
+            if driver is not None and "vst3" not in DRIVERS[driver].formats:
+                continue  # tier 1 reported it; don't probe a plugin nothing will load
+            plugin, why = world.find_vst3(p.vst3)
+            if plugin is None:
+                out.append(_d(r, "error", why, (*path, "vst3")))
+                continue
+            resolved[p.id] = plugin
+            if p.ui and not plugin.has_ui:
+                out.append(_d(r, "warning", f"{plugin.name} has no native window; ui: true does nothing",
+                              (*path, "ui")))
+            for sym, v in p.parameters.items():
+                out.extend(_check_param(r, (*path, "parameters", sym), plugin, sym, v))
+            continue
         if p.format != "lv2":
             continue
         if p.bundle:

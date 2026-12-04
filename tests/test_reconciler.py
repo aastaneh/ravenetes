@@ -508,3 +508,23 @@ def test_window_requests_that_cant_be_served(h):
     h.sync()
     code, resp = _request(h, "amp", True)
     assert code == 409 and "display: never" in resp["error"]
+
+
+def test_vst3_plugins_run_on_carla(h, tmp_path, monkeypatch):
+    from .test_vst3 import VERB  # noqa: PLC0415
+
+    bundle = tmp_path / "vst3" / "ZamVerb.vst3"
+    bundle.mkdir(parents=True)
+    monkeypatch.setenv("VST3_PATH", str(bundle.parent))
+    h.world.vst3_probe = lambda b: VERB
+    h.put(DEVICE + "---" + CARLA + "---" + rig_doc(
+        plugins=f"[{{id: syn, lv2: '{SYNTH}', host: carla}}, "
+                "{id: verb, vst3: ZamVerb, host: carla, ui: true, parameters: {wet_dry: 0.25}}]",
+        audio="[{from: 'syn:out_l', to: 'verb:input_1'}, {from: 'verb:output_1', to: 'scarlett:playback_l'}]"))
+    h.sync()
+    st = h.rig_status()
+    assert st["phase"] == "Ready", st
+    verb = h.backends["carla"].latest("verb")
+    assert verb.spec.format == "vst3" and verb.spec.uri == str(bundle.resolve())
+    assert verb.params == {"wet_dry": 0.25} and verb.window  # defaults aren't sent at start
+    assert ("r7s-syn:Out L", "r7s-verb:input_1") in h.graph.edges

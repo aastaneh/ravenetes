@@ -18,7 +18,7 @@ class InstanceSpec:
     """What a running instance is. A change to any field means a restart."""
 
     id: str
-    uri: str
+    uri: str  # LV2 URI, or a VST3 bundle's path
     host: str = "jalv"  # PluginHost name: moving a plugin to another host restarts it
     bundle: str | None = None
     ui: bool = False
@@ -28,6 +28,7 @@ class InstanceSpec:
     preset_uri: str | None = None
     # Hosts that load presets by name (Carla lists LV2 presets as programs).
     preset_label: str | None = None
+    format: str = "lv2"  # "lv2" | "vst3"
 
     @property
     def client(self) -> str:

@@ -71,10 +71,11 @@ class Preset:
 
 @dataclass
 class Plugin:
-    uri: str
+    uri: str  # for VST3: the bundle's path
     name: str
     bundle: str
     binary: str | None = None
+    format: str = "lv2"  # "lv2" | "vst3" (r7s.vst3 builds those from a Carla probe)
     classes: list[str] = field(default_factory=list)
     ui_types: list[str] = field(default_factory=list)
     ports: list[Port] = field(default_factory=list)
@@ -118,6 +119,7 @@ class Plugin:
             name=d["name"],
             bundle=d["bundle"],
             binary=d.get("binary"),
+            format=d.get("format", "lv2"),
             classes=list(d.get("classes", [])),
             ui_types=list(d.get("ui_types", [])),
             ports=ports,

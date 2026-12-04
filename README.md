@@ -73,6 +73,7 @@ spec:
 - [First rig in five minutes](#first-rig-in-five-minutes)
 - [Discovering your hardware](#discovering-your-hardware)
 - [Installing LV2 plugins](#installing-lv2-plugins)
+- [VST3 plugins](#vst3-plugins)
 - [Writing rigs](#writing-rigs)
 - [Day-to-day commands](#day-to-day-commands)
 - [Web UI](#web-ui)
@@ -114,11 +115,12 @@ third_party/jalv/build.sh
 The patches and the bugs behind them are documented in
 [`third_party/jalv/`](third_party/jalv/UPSTREAM.md).
 
-### Optional: Carla, for plugin windows
+### Optional: Carla, for plugin windows and VST3
 
 r7s can also run plugins inside [Carla](https://kx.studio/Applications:Carla),
 which lets a plugin show its own window while r7s keeps controlling it
-(jalv can't do both). You only need it on machines that use a
+(jalv can't do both), and runs VST3 plugins. You only need it on machines
+that use a
 `driver: carla` PluginHost (see [Writing rigs](#writing-rigs)). The distro
 packages are enough; there's nothing to build:
 
@@ -128,7 +130,7 @@ sudo apt install carla python3-pyqt5   # Carla's engine, and the system Qt
 
 `python3-pyqt5` is the system's Qt for Python. It comes with `carla`
 anyway; it's listed because the [plugin window tray](#plugin-window-tray) uses it.
-Ubuntu 26.04 ships Carla 2.5.10, which loads LV2 plugins in r7s today.
+Ubuntu 26.04 ships Carla 2.5.10, which loads LV2 and VST3 plugins in r7s.
 
 ### 3. r7s itself
 
@@ -322,6 +324,47 @@ Then reference the preset in the rig, by label or URI:
 
 ---
 
+## VST3 plugins
+
+Linux VST3 plugins run on a [Carla host](#pluginhost-optional-how-plugins-run)
+(install Carla first). Many packages ship them, e.g.
+`sudo apt install dpf-plugins-vst3 lsp-plugins-vst3`; downloaded ones go in
+`~/.vst3`. r7s looks in `$VST3_PATH`, or `~/.vst3`, `/usr/local/lib/vst3`
+and `/usr/lib/vst3`.
+
+```bash
+r7sctl plugins list --vst3                    # installed VST3 bundles
+r7sctl plugins inspect vst3:ZamVerb           # ports and parameters
+r7sctl plugins scaffold vst3:ZamVerb --id verb
+```
+
+```yaml
+- id: verb
+  vst3: ZamVerb                 # a bundle name in the VST3 paths, or an absolute path
+  host: carla                   # a PluginHost with driver: carla
+  ui: true
+  parameters:
+    wet_dry: 0.3                # "Wet / Dry"
+    master_level: 0.5           # "Master level (dB)"; 0.5 is the middle of its range
+```
+
+How VST3s differ from LV2 in a rig:
+- **Parameter names** come from the plugin's own names: "Wet / Dry" becomes
+  `wet_dry`. `plugins inspect` lists them.
+- **Parameter values are 0 to 1,** a position within the parameter's range
+  (VST3's own convention), not dB or Hz. `plugins inspect` shows the unit
+  each one controls. CC mappings work the same way.
+- **Ports** are `input_1`, `input_2`, `output_1`, … and `midi_in`.
+- **No presets.** Set state in the plugin's window; it isn't saved in the
+  rig yet.
+- **Windows-only plugins don't work.** A VST3 has to be built for Linux.
+
+The first time r7s sees a VST3 (or after it's upgraded) it loads it once in
+Carla to read its ports and parameters, which takes a second or two; the
+result is cached in `~/.cache/r7s/vst3`.
+
+---
+
 ## Writing rigs
 
 A rig file is one or more YAML documents of four kinds.
@@ -446,8 +489,8 @@ live only, like turning a knob, and your YAML doesn't change. A window you
 close stays closed until you reopen it, an apply changes `ui` (or
 `display`), or the plugin restarts. `ui` and `display` changes are applied
 without restarting the plugin.
-Rigs still name ports by their LV2 symbols on Carla hosts; r7s translates
-them to Carla's port names. With `process: shared`, a crash of the Carla
+Rigs still name LV2 ports by their symbols on Carla hosts; r7s translates
+them to Carla's port names. Carla hosts also run [VST3 plugins](#vst3-plugins). With `process: shared`, a crash of the Carla
 process restarts all of its plugins together (one `HostCrashed` event).
 
 Which host runs a plugin? The first of these that is set:
@@ -602,7 +645,9 @@ r7s is architecture-independent (Python, plus a jalv you build on the Pi).
 - **Plugin windows need Carla.** On jalv hosts plugins run headless: jalv
   can't show a plugin's own GUI and still take live parameter changes. Run
   the plugin on a `driver: carla` PluginHost instead.
-- **LV2 only.** VST3/CLAP are reserved in the schema; see the roadmap.
+- **LV2, plus VST3 on Carla hosts.** VST3s take 0–1 parameter values and
+  have no presets; Windows-only plugins don't load. CLAP is reserved in the
+  schema; see the roadmap.
 - **PipeWire for hardware.** Under plain jackd, plugins and plugin-to-plugin
   cables work, but hardware connections can't be resolved.
 - **The web UI is read-only by design.** Changes go through YAML.
@@ -617,7 +662,9 @@ Planned or under consideration, roughly in priority order:
 
 - **Rig banks and Program Change:** switch rigs (or parameter "Scenes"
   within a rig) from a foot controller's program changes.
-- **VST2/VST3 on the Carla driver,** and CLAP with a newer Carla.
+- **VST3 state:** save and restore a VST3's internal state (`.vstpreset`),
+  and parameter values in the plugin's own units.
+- **CLAP** with a newer Carla, and VST2.
 - **mod-host driver:** a single-process headless engine for small
   devices.
 - **MIDI filtering on connections** (e.g. `channels: [10]`), without a

@@ -15,9 +15,9 @@ the jalv driver. The carla and mod-host drivers are accepted by the schema
 but rejected by validation until they exist, and the parts of the design
 that only apply to them (shared-process crashes, `NoDisplay`, `HostStarted`)
 come with those drivers. The Carla spike passed on 2026-12-04 (see Execution
-modes). The Carla driver is implemented for LV2 plugins (2026-12-04);
-VST2/VST3 on Carla need plugin metadata r7s doesn't read yet. The desktop
-tray and window API (`r7sctl tray`, `r7sctl window`) followed the same day.
+modes). The Carla driver is implemented for LV2 plugins (2026-12-04). The
+desktop tray and window API (`r7sctl tray`, `r7sctl window`) followed the
+same day, then native Linux VST3 plugins on Carla hosts (see VST3 metadata).
 
 ## Motivation
 
@@ -253,7 +253,7 @@ checks each plugin against its host's driver.
 | Driver | Process model | Formats | Native UI | Presets | Status |
 |---|---|---|---|---|---|
 | `jalv` | one process per plugin | LV2 | no (see Execution modes) | yes | implemented |
-| `carla` | shared or per plugin (`process:`) | LV2 now; VST2/VST3 later (CLAP needs a newer Carla than Ubuntu's 2.5.10) | yes | yes, as Carla programs | implemented (LV2) |
+| `carla` | shared or per plugin (`process:`) | LV2, VST3 (CLAP needs a newer Carla than Ubuntu's 2.5.10) | yes | LV2: yes, as Carla programs; VST3: no | implemented |
 | `mod-host` | one shared process | LV2 | no | to be decided | planned |
 
 **Driver interface** (`r7s.backend`), the r7s equivalent of the CRI:
@@ -999,6 +999,46 @@ YAML.
 4. Structured logs (journal/JSON), xrun events, `logs`, and `system-check`.
 5. Web UI, then hotplug handling.
 
+## VST3 metadata
+
+LV2 bundles describe their ports and parameters in Turtle files r7s reads
+directly. VST3 plugins describe themselves only through their own code, so
+r7s asks Carla (`r7s.vst3`):
+
+- **Probing.** The Carla helper's `--probe PATH` mode loads one plugin in
+  Carla's Dummy engine (no JACK needed, so `validate` works anywhere Carla
+  is installed) and prints its audio and MIDI port counts, whether it has a
+  window, and its writable input parameters. A probe takes 1–2 s.
+- **Caching.** Results are cached in `~/.cache/r7s/vst3`, keyed by the
+  bundle's path and stamped with every file's mtime and size, so an upgrade
+  reprobes. VST3s are probed when a rig or command names one, not scanned
+  up front.
+- **One model.** A probe becomes the same `Plugin` model LV2 uses
+  (`format: vst3`, uri = the bundle's path), so validation, parameters,
+  CC mappings, port names and the reconciler need no VST3 cases.
+- **Naming in rigs.** `vst3: ZamVerb` is a bundle name in the VST3 paths
+  (`$VST3_PATH`, else `~/.vst3`, `/usr/local/lib/vst3`, `/usr/lib/vst3`);
+  an absolute or `~` path also works. Relative paths are refused because a
+  stored rig no longer has a directory to be relative to.
+- **Parameter symbols.** VST3 parameters have names but no symbols. Both
+  the probe and the helper derive them with one function
+  (`carla_host.param_symbols`): lowercased, non-alphanumerics to `_`,
+  repeats suffixed `_2`, `_3`. Deriving them in the helper too means r7sd
+  never sends Carla parameter indexes, which a plugin upgrade could shift.
+- **Values.** Carla 2.5 exposes VST3 parameters normalized to 0..1, so
+  rigs use 0..1. The plugin's unit goes in the parameter's display name,
+  not on the range, because it describes the plugin's display value.
+- **Ports.** Carla names a VST3's JACK ports `input_N`/`output_N` and one
+  `events-in`/`events-out`; r7s uses those as symbols, except MIDI, which is
+  `midi_in`/`midi_out` like most LV2 plugins.
+- **Not yet:** VST3 state (`.vstpreset`), values in the plugin's units
+  (Carla's parameter text), and Windows plugins through Carla's Wine bridge.
+
+Verified on 2026-12-04 with the distro's ZamVerb.vst3 and Vital.vst3: live
+parameter changes (`master_level` 0.25/0.5/0.75 gave -15/0/+15 dB, ZamVerb's
+-30..+30 dB range), MIDI into Vital, windows, a cable to a jalv plugin, and
+a shared-helper crash restarting both VST3s.
+
 ## Decision log (2026-11-15)
 
 | Question | Decision |
@@ -1050,3 +1090,7 @@ YAML.
 | Getting a window back | A desktop tray (`r7sctl tray`) listing plugins, plus `r7sctl window open/close` on the same API |
 | Tray toolkit | Qt `QSystemTrayIcon` from the system's PyQt5 (a Carla dependency), run under `/usr/bin/python3`; no pip Qt |
 | `ui` / `display` changes on drivers with windows | Applied live; no restart |
+| VST3 metadata | Probed through Carla's Dummy engine on first use, cached by bundle mtimes; converted to the LV2 `Plugin` model |
+| VST3 parameter names | Symbols derived from parameter names by one shared function in r7sd and the helper |
+| VST3 parameter values | Normalized 0..1, as Carla exposes them; units in the display name |
+| Windows VST3s (e.g. a Windows installer) | Not supported; native Linux builds only |

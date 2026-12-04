@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 
 import yaml
 
@@ -80,10 +81,22 @@ def _connectable(plugin: Plugin) -> dict[str, list[str]]:
     return {k: [p.symbol for p in v] for k, v in groups.items() if v}
 
 
+def _ref(plugin: Plugin) -> dict:
+    """How a rig names the plugin. VST3s go by bundle name when it's in the
+    VST3 paths, and need a Carla host."""
+    if plugin.format != "vst3":
+        return {"lv2": plugin.uri}
+    from . import vst3  # noqa: PLC0415
+
+    name = Path(plugin.uri).name.removesuffix(".vst3")
+    found, _ = vst3.find(name)
+    return {"vst3": name if found == Path(plugin.uri) else plugin.uri, "host": "carla"}
+
+
 def scaffold_dict(plugin: Plugin, plugin_id: str | None = None) -> dict:
     return {
         "id": plugin_id or slug(plugin.name),
-        "lv2": plugin.uri,
+        **_ref(plugin),
         "parameters": {
             p.symbol: default_value(p)
             for p in plugin.ports
@@ -100,8 +113,13 @@ def scaffold_yaml(plugin: Plugin, plugin_id: str | None = None, indent: int = 0,
     lines = [
         f"{pad}# {plugin.name}" + (f" ({plugin.category})" if plugin.category else ""),
         f"{pad}- id: {pid}",
-        f"{pad}  lv2: {json.dumps(plugin.uri)}",
     ]
+    ref = _ref(plugin)
+    if "vst3" in ref:
+        lines.append(f"{pad}  vst3: {json.dumps(ref['vst3'])}")
+        lines.append(f"{pad}  host: carla             # a PluginHost with driver: carla; VST3 values are 0..1")
+    else:
+        lines.append(f"{pad}  lv2: {json.dumps(plugin.uri)}")
     usable = [p for p in presets if not p.error]
     if usable:
         names = ", ".join(repr(p.label or p.uri) for p in usable[:6]) + (" …" if len(usable) > 6 else "")

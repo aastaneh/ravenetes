@@ -121,10 +121,25 @@ def plugins() -> None:
 
 @plugins.command("list")
 @click.option("--category", help="Only plugins of this LV2 class, e.g. Reverb.")
+@click.option("--vst3", "vst3_only", is_flag=True,
+              help="List VST3 bundles instead (inspect one with `plugins inspect vst3:NAME`).")
 @click.option("-o", "--output", type=OUTPUT_LIST, default="table", show_default=True)
 @_plugin_path_option
-def plugins_list(category, output, plugin_paths, no_cache) -> None:
+def plugins_list(category, vst3_only, output, plugin_paths, no_cache) -> None:
     """List installed plugins."""
+    if vst3_only:
+        from . import vst3  # noqa: PLC0415
+
+        rows = [{"name": b.name.removesuffix(".vst3"), "path": str(b)} for b in vst3.installed()]
+        if output == "json":
+            click.echo(json.dumps(rows, indent=2))
+        elif output == "yaml":
+            click.echo(yaml.safe_dump(rows, sort_keys=False), nl=False)
+        elif not rows:
+            click.echo("No VST3 plugins in " + ", ".join(vst3.default_paths()))
+        else:
+            click.echo(_table([[r["name"], r["path"]] for r in rows], ["NAME", "PATH"]))
+        return
     world = _world(plugin_paths, no_cache)
     found = world.all(category)
     if category and not found:
@@ -162,6 +177,12 @@ def plugins_search(query, category, output, plugin_paths, no_cache) -> None:
 
 
 def _lookup(world: PluginWorld, uri: str) -> Plugin:
+    if uri.startswith("vst3:") or uri.removesuffix("/").endswith(".vst3"):
+        plugin, why = world.find_vst3(uri.removeprefix("vst3:"))
+        if plugin is None:
+            _err(why)
+            sys.exit(1)
+        return plugin
     plugin = world.get(uri)
     if plugin is not None:
         return plugin
@@ -193,9 +214,14 @@ def plugins_inspect(uri, output, plugin_paths, no_cache) -> None:
         click.echo(yaml.safe_dump(plugin.to_dict(), sort_keys=False), nl=False)
         return
     click.echo(f"Name:      {plugin.name}")
-    click.echo(f"URI:       {plugin.uri}")
+    if plugin.format == "vst3":
+        click.echo("Format:    VST3 (runs on a driver: carla host; parameter values are 0..1)")
+        click.echo(f"Path:      {plugin.uri}")
+    else:
+        click.echo(f"URI:       {plugin.uri}")
     click.echo(f"Category:  {', '.join(plugin.classes) or '-'}")
-    click.echo(f"Bundle:    {plugin.bundle}")
+    if plugin.format != "vst3":
+        click.echo(f"Bundle:    {plugin.bundle}")
     click.echo(f"Native UI: {', '.join(plugin.ui_types) or 'none'}")
     if presets:
         click.echo("\nPresets (use as  preset: <label or URI>):")

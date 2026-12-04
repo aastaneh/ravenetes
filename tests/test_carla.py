@@ -121,8 +121,11 @@ def test_carla_hosts_load_lv2_with_windows_and_presets():
     text = CARLA_HOST + rig(plugins="- {id: amp, lv2: urn:r7s:test:amp, host: carla, ui: true, preset: Crunch}")
     r = parse(text)
     assert [d for d in validate_structure(r) if d.severity != "info"] == []
-    vst = CARLA_HOST + rig(plugins="- {id: v, vst3: /usr/lib/vst3/X.vst3, host: carla}")
-    assert any("can't load vst3" in d.message for d in validate_structure(parse(vst)))
+    clap = CARLA_HOST + rig(plugins="- {id: v, clap: /usr/lib/clap/X.clap, host: carla}")
+    assert any("can't load clap" in d.message for d in validate_structure(parse(clap)))
+    vst = rig(plugins="- {id: v, vst3: ZamVerb}")  # on the built-in jalv host
+    assert any("can't load vst3" in d.message and "driver: carla can" in d.message
+               for d in validate_structure(parse(vst)))
 
 
 def test_ui_on_a_plugin_without_a_window_warns_on_carla():

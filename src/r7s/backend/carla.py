@@ -320,7 +320,7 @@ class CarlaBackend:
         self._instances[spec.id] = inst
         try:
             reply = helper.request({"op": "add", "id": spec.id, "client": spec.client, "uri": spec.uri,
-                                    "params": params, "program": spec.preset_label})
+                                    "format": spec.format, "params": params, "program": spec.preset_label})
         except BackendError:
             self._instances.pop(spec.id, None)
             if not shared:

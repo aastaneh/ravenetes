@@ -24,14 +24,14 @@ class Capabilities:
 
 DRIVERS: dict[str, Capabilities] = {
     "jalv": Capabilities(frozenset({"lv2"}), ui=False, presets=True),
-    # VST2/VST3 need plugin metadata r7s doesn't read yet; CLAP needs a newer Carla.
-    "carla": Capabilities(frozenset({"lv2"}), ui=True, presets=True),
+    # VST2 isn't wired up yet; CLAP needs a newer Carla than Ubuntu's 2.5.10.
+    "carla": Capabilities(frozenset({"lv2", "vst3"}), ui=True, presets=True),
     "mod-host": Capabilities(frozenset({"lv2"}), ui=False, presets=False, implemented=False),
 }
 
 
 def jack_port_name(driver: str, plugin: Plugin, port: Port) -> str:
-    """The JACK port a driver registers for an LV2 port.
+    """The JACK port a driver registers for a plugin's port.
 
     jalv uses the symbol. Carla uses the port's name for audio and CV, and
     its own `events-in`/`events-out` when the plugin has exactly one MIDI

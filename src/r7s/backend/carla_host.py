@@ -8,8 +8,9 @@ under a Python other than r7sd's.
 Protocol: one JSON object per line.
 
 r7sd -> helper:
-    {"op": "add", "id", "client", "uri", "params": {symbol: value},
-     "program": label | null, "window": bool}                  -> reply
+    {"op": "add", "id", "client", "uri", "format": "lv2" | "vst3",
+     "params": {symbol: value}, "program": label | null, "window": bool}  -> reply
+    (for vst3, "uri" is the bundle's path)
     {"op": "set", "id", "symbol", "value"}                     (no reply)
     {"op": "window", "id", "open": bool}                       -> reply
     {"op": "remove", "id"}                                     -> reply
@@ -24,6 +25,11 @@ helper -> r7sd:
 Every Carla call happens on the main thread, which also runs engine_idle():
 window events and callbacks depend on it. A reader thread only queues stdin.
 Carla's own C-level prints go to stderr; stdout carries only the protocol.
+
+`--probe PATH` instead prints one VST3 plugin's metadata as JSON and exits,
+using Carla's Dummy engine so it works without JACK (r7s.vst3 caches it).
+VST3 parameters have no symbols; both modes make them from the parameter
+names with `param_symbols`, so r7sd and the helper agree on them.
 """
 
 from __future__ import annotations
@@ -31,6 +37,7 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
 import sys
 import threading
 
@@ -58,18 +65,101 @@ def send(obj: dict) -> None:
         OUT.flush()
 
 
-def main() -> int:
+def symbol_for(name: str) -> str:
+    """'Wet / Dry' -> 'wet_dry'; a valid LV2-style symbol."""
+    sym = re.sub(r"[^0-9a-z]+", "_", name.casefold()).strip("_") or "param"
+    return f"p_{sym}" if sym[0].isdigit() else sym
+
+
+def param_symbols(names: list[str]) -> list[str]:
+    """Symbols for a VST3's parameters in order; repeats get _2, _3, ..."""
+    out, seen = [], set()
+    for name in names:
+        base = symbol_for(name)
+        sym, n = base, 1
+        while sym in seen:
+            n += 1
+            sym = f"{base}_{n}"
+        seen.add(sym)
+        out.append(sym)
+    return out
+
+
+def _load_carla():
+    """(carla_backend module, CarlaHostDLL) or (None, why)."""
     sys.path.insert(0, BINDINGS_DIR)
     try:
         import carla_backend as cb  # noqa: PLC0415
     except ImportError as e:
-        send({"event": "fatal", "message": f"Carla's Python bindings not found in {BINDINGS_DIR}: {e}"})
-        return 1
+        return None, f"Carla's Python bindings not found in {BINDINGS_DIR}: {e}"
     lib = os.path.join(LIB_DIR, "libcarla_standalone2.so")
     try:
-        host = cb.CarlaHostDLL(lib, False)
+        return cb, cb.CarlaHostDLL(lib, False)
     except OSError as e:
-        send({"event": "fatal", "message": f"cannot load {lib}: {e}"})
+        return None, f"cannot load {lib}: {e}"
+
+
+def _input_params(host, cb, pid: int) -> list[int]:
+    """Indexes of the parameters r7s can set: enabled, writable inputs."""
+    out = []
+    for i in range(host.get_parameter_count(pid)):
+        d = host.get_parameter_data(pid, i)
+        if d["type"] != cb.PARAMETER_INPUT or not d["hints"] & cb.PARAMETER_IS_ENABLED:
+            continue
+        if d["hints"] & cb.PARAMETER_IS_READ_ONLY:
+            continue
+        out.append(i)
+    return out
+
+
+def _vst3_symbols(host, cb, pid: int) -> dict[str, int]:
+    idx = _input_params(host, cb, pid)
+    names = [host.get_parameter_info(pid, i)["name"] for i in idx]
+    return dict(zip(param_symbols(names), idx))
+
+
+def probe(path: str) -> int:
+    cb, host = _load_carla()
+    if cb is None:
+        send({"error": host})
+        return 1
+    host.set_engine_option(cb.ENGINE_OPTION_PROCESS_MODE, cb.ENGINE_PROCESS_MODE_CONTINUOUS_RACK, "")
+    host.set_engine_option(cb.ENGINE_OPTION_PATH_BINARIES, 0, LIB_DIR)
+    if not host.engine_init("Dummy", "r7s-probe"):
+        send({"error": f"Carla's engine didn't start: {host.get_last_error()}"})
+        return 1
+    try:
+        if not host.add_plugin(cb.BINARY_NATIVE, cb.PLUGIN_VST3, path, "probe", "", 0, None, 0):
+            send({"error": host.get_last_error() or f"Carla can't load {path}"})
+            return 1
+        info = host.get_plugin_info(0)
+        params = []
+        for sym, i in _vst3_symbols(host, cb, 0).items():
+            pi, pd, pr = host.get_parameter_info(0, i), host.get_parameter_data(0, i), host.get_parameter_ranges(0, i)
+            params.append({
+                "index": i, "symbol": sym, "name": pi["name"], "unit": (pi["unit"] or "").strip() or None,
+                "min": pr["min"], "max": pr["max"], "default": pr["def"],
+                "toggled": bool(pd["hints"] & cb.PARAMETER_IS_BOOLEAN),
+                "integer": bool(pd["hints"] & cb.PARAMETER_IS_INTEGER),
+                "logarithmic": bool(pd["hints"] & cb.PARAMETER_IS_LOGARITHMIC),
+            })
+        audio, midi = host.get_audio_port_count_info(0), host.get_midi_port_count_info(0)
+        send({
+            "name": info["label"] or info["name"], "maker": info["maker"], "category": info["category"],
+            "hasWindow": bool(info["hints"] & cb.PLUGIN_HAS_CUSTOM_UI),
+            "audioIns": audio["ins"], "audioOuts": audio["outs"], "midiIns": midi["ins"], "midiOuts": midi["outs"],
+            "params": params,
+        })
+        return 0
+    finally:
+        host.remove_all_plugins()
+        host.engine_close()
+
+
+def main() -> int:
+    cb, host = _load_carla()
+    if cb is None:
+        send({"event": "fatal", "message": host})
         return 1
 
     order: list[str] = []  # r7s ids in Carla plugin-index order
@@ -118,7 +208,12 @@ def main() -> int:
         rid, client = c["id"], c["client"]
         if rid in order:
             return {"reply": "error", "message": f"{rid} is already loaded"}
-        if not host.add_plugin(cb.BINARY_NATIVE, cb.PLUGIN_LV2, "", client, c["uri"], 0, None, 0):
+        vst3 = c.get("format") == "vst3"
+        if vst3:
+            ok = host.add_plugin(cb.BINARY_NATIVE, cb.PLUGIN_VST3, c["uri"], client, "", 0, None, 0)
+        else:
+            ok = host.add_plugin(cb.BINARY_NATIVE, cb.PLUGIN_LV2, "", client, c["uri"], 0, None, 0)
+        if not ok:
             return {"reply": "error", "message": host.get_last_error() or f"cannot load {c['uri']}"}
         pid = host.get_current_plugin_count() - 1
         order.append(rid)
@@ -128,10 +223,13 @@ def main() -> int:
             order.pop()
             return {"reply": "error", "message": f"JACK client {client!r} already exists (Carla named it {name!r})"}
         params[rid] = {}
-        for i in range(host.get_parameter_count(pid)):
-            sym = host.get_parameter_info(pid, i)["symbol"]
-            if sym:
-                params[rid][sym] = i
+        if vst3:
+            params[rid] = _vst3_symbols(host, cb, pid)
+        else:
+            for i in range(host.get_parameter_count(pid)):
+                sym = host.get_parameter_info(pid, i)["symbol"]
+                if sym:
+                    params[rid][sym] = i
         if c.get("program"):
             names = [host.get_program_name(pid, i) for i in range(host.get_program_count(pid))]
             if c["program"] not in names:
@@ -205,4 +303,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--probe":
+        sys.exit(probe(sys.argv[2]))
     sys.exit(main())

@@ -131,13 +131,19 @@ def compute_desired(
             continue
         hspec = hosts[host]
         caps = DRIVERS[hspec.driver]
-        if p.format != "lv2":
-            desired.errors.append(f"{p.id}: {p.format} plugins aren't supported")
+        if p.format not in caps.formats:
+            desired.errors.append(f"{p.id}: host {host} ({hspec.driver}) can't load {p.format} plugins")
             continue
-        plugin = world.get(p.lv2)
-        if plugin is None:
-            desired.errors.append(f"{p.id}: plugin {p.lv2!r} is no longer installed")
-            continue
+        if p.format == "vst3":
+            plugin, why = world.find_vst3(p.vst3)
+            if plugin is None:
+                desired.errors.append(f"{p.id}: {why}")
+                continue
+        else:
+            plugin = world.get(p.lv2)
+            if plugin is None:
+                desired.errors.append(f"{p.id}: plugin {p.lv2!r} is no longer installed")
+                continue
         params: dict[str, float] = {
             q.symbol: q.default for q in plugin.ports if q.is_control_input and q.default is not None
         }
@@ -167,8 +173,8 @@ def compute_desired(
                 explicit.add(sym)
         # `ui` isn't part of the instance: windows open and close live.
         if hspec.driver == "carla":
-            spec = InstanceSpec(id=p.id, uri=p.lv2, host=host, bundle=p.bundle,
-                                preset_label=preset.label if preset else None)
+            spec = InstanceSpec(id=p.id, uri=plugin.uri, host=host, bundle=p.bundle,
+                                preset_label=preset.label if preset else None, format=plugin.format)
         else:
             spec = InstanceSpec(
                 id=p.id, uri=p.lv2, host=host, bundle=p.bundle,
