@@ -1,8 +1,7 @@
 apiVersion: r7s/v1
 kind: Config
 spec:
-  backend: auto
-  display: auto
+  defaultHost: jalv
   pluginPaths:
     - ~/.lv2
     - /usr/local/lib/lv2

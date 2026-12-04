@@ -37,19 +37,25 @@ class Rig:
         self.graph = FakeGraph()
         self.hw_dump = pwfake.scarlett()
         self.plug_scarlett(True)
-        self.backend = FakeBackend(self.world, self.graph)
+        self.backend = FakeBackend(self.world, self.graph)  # the built-in jalv host
+        self.backends = {"jalv": self.backend}
+        self.made: list[str] = []  # host names, each time a backend was (re)made
         self.clock = Clock()
         self.hw_fail = False
         self.cards = None  # sysfs cards (None: unknown)
         self.seq = None  # sequencer ports (None: unknown)
         self.r = Reconciler(
             self.store,
-            make_backend=lambda res: self.backend,
+            make_backend=self.make_backend,
             make_graph=lambda cb: self.graph,
             make_world=lambda res: self.world,
             hw_snapshot=self.snapshot,
             clock=self.clock,
         )
+
+    def make_backend(self, name, spec, res):
+        self.made.append(name)
+        return self.backends.setdefault(name, FakeBackend(self.world, self.graph))
 
     def snapshot(self):
         if self.hw_fail:
@@ -297,3 +303,63 @@ def test_ui_flag_never_reaches_the_backend_or_restarts(h):
     h.put(BASIC)  # ui flag removed: same instance, no restart
     h.sync()
     assert h.backend.latest("amp") is inst and h.backend.stopped == []
+
+
+HOSTS = """
+apiVersion: r7s/v1
+kind: PluginHost
+metadata: {name: dev}
+spec: {driver: jalv, jalv: {path: /opt/dev/jalv}}
+"""
+
+TWO_HOSTS = rig_doc(plugins=f"[{{id: amp, lv2: '{AMP}'}}, {{id: syn, lv2: '{SYNTH}', host: dev}}]")
+
+
+def test_plugins_run_on_their_own_hosts(h):
+    h.put(DEVICE + "---" + HOSTS + "---" + TWO_HOSTS)
+    st = h.sync()
+    assert [i.spec.id for i in h.backend.instances] == ["amp"]
+    assert [i.spec.id for i in h.backends["dev"].instances] == ["syn"]
+    assert h.rig_status()["plugins"]["syn"]["host"] == "dev"
+    assert st["hosts"]["dev"]["plugins"] == ["syn"] and st["hosts"]["jalv"]["builtin"]
+
+
+def test_changing_a_host_restarts_only_its_plugins(h):
+    h.put(DEVICE + "---" + HOSTS + "---" + TWO_HOSTS)
+    h.sync()
+    amp, syn = h.backend.latest("amp"), h.backends["dev"].latest("syn")
+    h.put(HOSTS.replace("/opt/dev/jalv", "/opt/dev2/jalv"))
+    h.sync()
+    assert h.backend.latest("amp") is amp and amp.alive()
+    assert h.backends["dev"].latest("syn") is not syn and not syn.alive()
+    assert any(e.reason == "HostChanged" and e.object == "host/dev" for e in h.r.events)
+
+
+def test_moving_a_plugin_to_another_host_restarts_it(h):
+    h.put(DEVICE + "---" + HOSTS + "---" + TWO_HOSTS)
+    h.sync()
+    amp = h.backend.latest("amp")
+    h.put(TWO_HOSTS.replace("id: amp, lv2", "id: amp, host: dev, lv2"))
+    h.sync()
+    assert not amp.alive() and h.backends["dev"].latest("amp").alive()
+
+
+def test_config_default_host_and_unchanged_hosts_are_not_rebuilt(h):
+    h.put(DEVICE + "---" + HOSTS + "---" + BASIC
+          + "---\napiVersion: r7s/v1\nkind: Config\nspec: {defaultHost: dev}\n")
+    h.sync(3)
+    assert h.backends["dev"].latest("amp").alive() and h.backend.instances == []
+    assert sorted(h.made) == ["dev", "jalv"]  # once each, not every pass
+
+
+def test_a_host_that_cant_start_fails_its_plugins(h):
+    def broken(name, spec, res):
+        from r7s.backend.base import BackendError
+        raise BackendError("the carla driver isn't implemented yet")
+
+    h.r._make_backend = broken
+    h.put(DEVICE + "---" + BASIC)
+    st = h.sync()
+    assert h.rig_status()["plugins"]["amp"]["state"] != "Running"
+    assert "host/jalv: the carla driver isn't implemented yet" in st["problems"]
+    assert any(e.reason == "StartFailed" and "unavailable" in e.message for e in h.r.events)

@@ -20,7 +20,8 @@ from .endpoints import EndpointError, parse_device_port, parse_endpoint
 from .loader import Loaded, LoadResult
 from .lv2.model import Plugin, Port
 from .lv2.world import PluginWorld
-from .schema import SUPPORTED_FORMATS, Backend, Display, ParamMapping, Rig, param_initial
+from .hosts import DRIVERS, default_host, host_for, host_specs
+from .schema import BUILTIN_HOST, Display, ParamMapping, PluginHostSpec, Rig, param_initial
 
 SECTIONS = ("audio", "midi")
 EPS = 1e-6
@@ -34,6 +35,7 @@ class Known:
 
     devices: frozenset[str] = frozenset()
     rigs: frozenset[str] = frozenset()
+    hosts: frozenset[str] = frozenset()
 
 
 def _a(word: str) -> str:
@@ -56,10 +58,25 @@ def validate_structure(
     ref_sev = "error" if strict_refs else "warning"
     devices = {r.name for r in result.of_kind("Device")} | known.devices
     rigs = {r.name for r in result.of_kind("Rig")} | known.rigs
+    hosts = HostNames(
+        names={BUILTIN_HOST, *(r.name for r in result.of_kind("PluginHost")), *known.hosts},
+        specs=host_specs(result),
+        default=default_host(result),
+    )
     out: list[Diagnostic] = []
 
     for r in result.of_kind("Rig"):
-        out.extend(_check_rig(r, devices, ref_sev))
+        out.extend(_check_rig(r, devices, hosts, ref_sev))
+
+    for h in result.of_kind("PluginHost"):
+        spec: PluginHostSpec = h.resource.spec
+        caps = DRIVERS[spec.driver]
+        if not caps.implemented:
+            out.append(h.diag("error", f"the {spec.driver} driver isn't implemented yet; use driver: jalv",
+                              ("spec", "driver")))
+        elif spec.display == Display.always and not caps.ui:
+            out.append(h.diag("error", f"the {spec.driver} driver can't show plugin windows, so display: always "
+                              "can never be met; use auto or never", ("spec", "display")))
 
     actives = result.of_kind("ActiveRig")
     for extra in actives[1:]:
@@ -74,23 +91,36 @@ def validate_structure(
     for extra in configs[1:]:
         out.append(extra.diag("error", f"only one Config allowed; also defined as {configs[0].ref}"))
     for c in configs:
-        if c.resource.spec.backend == Backend.mod_host:
-            out.append(
-                c.diag("warning", "the mod-host backend isn't implemented yet; r7s will use jalv", ("spec", "backend"))
-            )
-        if c.resource.spec.display == Display.always:
-            out.append(c.diag("warning", NO_NATIVE_UI, ("spec", "display")))
+        spec = c.resource.spec
+        if spec.default_host and spec.default_host not in hosts.names:
+            out.append(c.diag(ref_sev, f"no PluginHost named {spec.default_host!r}"
+                              + _close(spec.default_host, hosts.names), ("spec", "defaultHost")))
+        if spec.jalv_path is not None:
+            if any(h.name == BUILTIN_HOST for h in result.of_kind("PluginHost")) or BUILTIN_HOST in known.hosts:
+                msg = (f"jalvPath is ignored: PluginHost/{BUILTIN_HOST} replaces the built-in host; "
+                       "set its spec.jalv.path instead")
+            else:
+                msg = (f"jalvPath is deprecated; apply a PluginHost named {BUILTIN_HOST!r} with "
+                       "spec.jalv.path instead")
+            out.append(c.diag("warning", msg, ("spec", "jalvPath")))
     return out
 
 
-NO_NATIVE_UI = ("native plugin windows aren't supported yet: jalv can't show one and stay "
-                "controllable, so plugins run headless (planned with the Carla backend)")
+@dataclass
+class HostNames:
+    names: set[str]  # every PluginHost a reference may name
+    specs: dict[str, PluginHostSpec]  # the ones whose spec we can see
+    default: str  # Config defaultHost, or the built-in host
 
 
-def _check_rig(r: Loaded, devices: set[str], ref_sev: str) -> list[Diagnostic]:
+def _check_rig(r: Loaded, devices: set[str], hosts: HostNames, ref_sev: str) -> list[Diagnostic]:
     rig: Rig = r.resource
     out: list[Diagnostic] = []
     ids: dict[str, int] = {}
+
+    if rig.spec.host and rig.spec.host not in hosts.names:
+        out.append(r.diag(ref_sev, f"no PluginHost named {rig.spec.host!r}" + _close(rig.spec.host, hosts.names),
+                          ("spec", "host")))
 
     for i, p in enumerate(rig.spec.plugins):
         path = ("spec", "plugins", i)
@@ -100,12 +130,10 @@ def _check_rig(r: Loaded, devices: set[str], ref_sev: str) -> list[Diagnostic]:
         ids[p.id] = i
         if p.id in devices:
             out.append(r.diag("error", f"plugin id {p.id!r} collides with a Device of the same name", (*path, "id")))
-        if p.ui:
-            out.append(r.diag("warning", NO_NATIVE_UI, (*path, "ui")))
-        if p.format not in SUPPORTED_FORMATS:
-            out.append(
-                r.diag("error", f"{p.format} plugins aren't supported yet; this version hosts LV2 only", (*path, p.format))
-            )
+        if p.host and p.host not in hosts.names:
+            out.append(r.diag(ref_sev, f"no PluginHost named {p.host!r}" + _close(p.host, hosts.names),
+                              (*path, "host")))
+        out.extend(_check_host_support(r, p, host_for(p, rig.spec, hosts.default), hosts, path))
         for sym, v in p.parameters.items():
             if isinstance(v, ParamMapping) and v.device and v.device not in devices:
                 out.append(
@@ -164,6 +192,29 @@ def _check_rig(r: Loaded, devices: set[str], ref_sev: str) -> list[Diagnostic]:
 
     for cycle in _find_cycles(edges, order=list(ids)):
         out.append(r.diag("error", "feedback loop: " + " → ".join(cycle), ("spec", "connections")))
+    return out
+
+
+def _check_host_support(r: Loaded, p, name: str, hosts: HostNames, path) -> list[Diagnostic]:
+    """Can the plugin's host do what the plugin asks? Skipped when the host's
+    spec isn't visible (offline, defined only in the daemon's store)."""
+    spec = hosts.specs.get(name)
+    if spec is None:
+        return []
+    caps = DRIVERS[spec.driver]
+    if not caps.implemented:
+        return []  # reported on the PluginHost itself
+    out = []
+    via = f"host {name!r} ({spec.driver})" if name != spec.driver else f"the {name} host"
+    if p.format not in caps.formats:
+        loads = ", ".join(sorted(caps.formats))
+        out.append(r.diag("error", f"{via} can't load {p.format} plugins, only {loads}; pick another host "
+                          "with 'host:' (Carla, for VST3 and CLAP, isn't implemented yet)", (*path, p.format)))
+    if p.preset and not caps.presets:
+        out.append(r.diag("error", f"{via} can't load presets", (*path, "preset")))
+    if p.ui and not caps.ui and spec.display != Display.never:
+        out.append(r.diag("warning", f"{via} can't show plugin windows, so this plugin runs headless "
+                          "(native windows are planned with the Carla driver)", (*path, "ui")))
     return out
 
 

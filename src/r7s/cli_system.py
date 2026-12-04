@@ -290,6 +290,15 @@ def check_daemon(socket: str | None) -> list[Check]:
         out.append(Check("r7sd", "ok", f"{d.get('version')} running (pid {d.get('pid')}); "
                          + (f"Rig/{rig} {phase}" if rig else "no active rig")
                          + f"; {st.get('xruns', 0)} xruns"))
+        for name, h in (st.get("hosts") or {}).items():
+            problems = h.get("problems") or []
+            info = h.get("info") or {}
+            where = f"{info.get('backend', h.get('driver'))} {info.get('version') or ''} at {info.get('path')}"
+            if problems:
+                out.append(Check(f"host/{name}", "fail", "; ".join(problems)))
+            else:
+                out.append(Check(f"host/{name}", "ok", where.replace("  ", " ")
+                                 + (" (patched)" if info.get("patched") else "")))
     except DaemonUnavailable:
         out.append(Check("r7sd", "warn", "not running", "systemctl --user start r7sd, or run r7sd"))
     unit = Path("~/.config/systemd/user/r7sd.service").expanduser()

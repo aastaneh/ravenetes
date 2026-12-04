@@ -387,12 +387,41 @@ spec: {rig: guitar-rig}
 Keep several Rigs stored and switch by applying a different ActiveRig. r7s
 keeps plugins that both rigs share running across the switch.
 
+### `PluginHost` (optional): how plugins run
+
+A PluginHost names the program that runs plugins (its **driver**) and that
+program's settings. Rigs pick one by name, the way a Kubernetes pod picks a
+`RuntimeClass`. You don't need one to get started: r7s always has a built-in
+host called `jalv`.
+
+```yaml
+apiVersion: r7s/v1
+kind: PluginHost
+metadata: {name: jalv}          # same name as the built-in host, so it replaces it
+spec:
+  driver: jalv                  # jalv today; carla and mod-host are planned
+  display: auto                 # auto | always | never: may plugins open windows?
+  jalv:
+    path: ~/.local/opt/r7s-jalv/bin/jalv
+```
+
+Which host runs a plugin? The first of these that is set:
+1. `host:` on the plugin
+2. `host:` on the Rig
+3. `defaultHost` in Config
+4. the built-in `jalv`
+
+Like Devices, PluginHosts describe one machine. Leave `host:` out of rigs
+unless a rig really needs a particular host; then the same rig runs on each
+machine with whatever host that machine sets as its default.
+
 ### `Config` (optional)
 
 ```yaml
 apiVersion: r7s/v1
 kind: Config
 spec:
+  defaultHost: jalv                       # PluginHost for rigs and plugins without host:
   pluginPaths: [~/.lv2, /usr/lib/lv2]     # override plugin search paths
   log:
     backend: auto                         # auto | journal | file
@@ -414,11 +443,12 @@ reconcile semantics and why each choice was made, is in
 |---|---|
 | `r7sctl apply -f FILE… [--wait] [--dry-run]` | validate and apply; only changes are applied |
 | `r7sctl diff -f FILE…` | what `apply` would change (exit 1 if anything) |
-| `r7sctl get [rigs\|devices\|all] [-o yaml]` | what's stored, with live status |
-| `r7sctl describe rig NAME` | plugin states, connections (with reasons), recent events |
+| `r7sctl get [rigs\|devices\|hosts\|all] [-o yaml]` | what's stored, with live status |
+| `r7sctl describe rig NAME` | plugin states and hosts, connections (with reasons), recent events |
+| `r7sctl describe host NAME` | a PluginHost's binary, running plugins, problems and events |
 | `r7sctl snapshot RIG > saved.yaml` | the rig with **current knob positions**: save a sound |
 | `r7sctl delete rig NAME` / `delete -f FILE` | remove (refused if something still refers to it) |
-| `r7sctl status` | daemon, JACK, backend and web UI at a glance |
+| `r7sctl status` | daemon, JACK, plugin hosts and web UI at a glance |
 | `r7sctl ui [--open]` | the web UI's address |
 | `r7sctl logs [-f] [-p err] [-u plugin/NAME]` | the event log |
 | `r7sctl system-check` | is everything installed and working? |
@@ -514,9 +544,9 @@ Planned or under consideration, roughly in priority order:
 
 - **Rig banks and Program Change:** switch rigs (or parameter "Scenes"
   within a rig) from a foot controller's program changes.
-- **Carla backend:** native plugin windows, plus VST3, CLAP and VST2
-  plugins.
-- **mod-host backend:** a single-process headless engine for small
+- **Carla driver** (a PluginHost with `driver: carla`): native plugin
+  windows, plus VST3, CLAP and VST2 plugins.
+- **mod-host driver:** a single-process headless engine for small
   devices.
 - **MIDI filtering on connections** (e.g. `channels: [10]`), without a
   separate filter plugin.

@@ -86,11 +86,25 @@ def _document(r: Loaded) -> dict:
         jp = spec.get("jalvPath")
         if isinstance(jp, str) and not jp.startswith(("/", "~")):
             spec["jalvPath"] = str((r.base_dir / jp).resolve())
+    elif r.kind == "PluginHost":
+        jalv = spec.get("jalv")
+        jp = jalv.get("path") if isinstance(jalv, dict) else None
+        if isinstance(jp, str) and not jp.startswith(("/", "~")):
+            jalv["path"] = str((r.base_dir / jp).resolve())
     return {
         "data": data,
         "source": r.source,
         "lines": [[list(path), line] for path, line in r.lines.items()],
     }
+
+
+def _host_binary(st: dict) -> str:
+    """'jalv 1.8.0 at /path (patched)' from a host's status."""
+    info = st.get("info") or {}
+    if not info.get("path"):
+        return "-"
+    out = f"{info.get('backend', '')} {info.get('version') or ''}".strip() + f" at {info['path']}"
+    return out + (" (patched)" if info.get("patched") else "")
 
 
 def _load_or_exit(inputs, recursive):
@@ -181,10 +195,10 @@ def register(main: click.Group) -> None:  # noqa: C901 (one place for all comman
                   show_default=True)
     @_socket_option
     def get(kind, name, output, socket):
-        """List resources: get rigs | get rig/NAME | get devices | get all."""
+        """List resources: get rigs | get rig/NAME | get devices | get hosts | get all."""
         kind, name = _parse_target(kind, name)
         if kind != "all" and canonical_kind(kind) is None:
-            _err(f"unknown kind {kind!r}; use rig, device, activerig, config, or all")
+            _err(f"unknown kind {kind!r}; use rig, device, host, activerig, config, or all")
             sys.exit(2)
         client = Client(socket)
         if name:
@@ -242,15 +256,26 @@ def register(main: click.Group) -> None:  # noqa: C901 (one place for all comman
                 rows.append([p + i["name"], bus, spec.get(bus), present,
                              st.get("capture") or "-", st.get("playback") or "-", _age(i.get("appliedAt"))])
             return _table(rows, ["NAME", "BUS", "ID", "PRESENT", "CAPTURE", "PLAYBACK", "AGE"])
+        if kind == "PluginHost":
+            rows = []
+            for i in items:
+                spec = i["manifest"].get("spec") or {}
+                st = i.get("status") or {}
+                problems = st.get("problems") or []
+                rows.append([p + i["name"], spec.get("driver"), spec.get("display", "auto"),
+                             len(st.get("plugins") or []) if st else "-",
+                             f"{len(problems)} problem(s)" if problems else ("ok" if st else "-"),
+                             _age(i.get("appliedAt"))])
+            return _table(rows, ["NAME", "DRIVER", "DISPLAY", "PLUGINS", "HEALTH", "AGE"])
         if kind == "ActiveRig":
             return _table([[p + i["name"], i["manifest"]["spec"]["rig"], _age(i.get("appliedAt"))] for i in items],
                           ["NAME", "RIG", "AGE"])
         rows = []
         for i in items:
             spec = i["manifest"].get("spec") or {}
-            rows.append([p + i["name"], spec.get("backend", "auto"), spec.get("display", "auto"),
+            rows.append([p + i["name"], spec.get("defaultHost") or "jalv",
                          ":".join(spec.get("pluginPaths") or []) or "(default)", _age(i.get("appliedAt"))])
-        return _table(rows, ["NAME", "BACKEND", "DISPLAY", "PLUGIN PATHS", "AGE"])
+        return _table(rows, ["NAME", "DEFAULT HOST", "PLUGIN PATHS", "AGE"])
 
     @main.command()
     @click.argument("kind")
@@ -261,7 +286,7 @@ def register(main: click.Group) -> None:  # noqa: C901 (one place for all comman
         kind, name = _parse_target(kind, name)
         k = canonical_kind(kind or "")
         if k is None or not name:
-            _err("usage: r7sctl describe rig NAME | device NAME")
+            _err("usage: r7sctl describe rig NAME | device NAME | host NAME")
             sys.exit(2)
         code, d = _call(Client(socket), "GET", f"/v1/resources/{k}/{name}")
         if code != 200:
@@ -284,9 +309,9 @@ def register(main: click.Group) -> None:  # noqa: C901 (one place for all comman
                     extra = p.get("lastError") or (f"exit {p['lastExit']}" if p.get("lastExit") is not None else "")
                     if p.get("retryIn"):
                         extra += f", retry in {p['retryIn']}s"
-                    rows.append(["  " + pid, p.get("state"), p.get("pid") or "-", p.get("restarts", 0),
-                                 p.get("client"), extra.strip(", ")])
-                click.echo(_table(rows, ["  ID", "STATE", "PID", "RESTARTS", "JACK CLIENT", "NOTE"]))
+                    rows.append(["  " + pid, p.get("state"), p.get("host") or "-", p.get("pid") or "-",
+                                 p.get("restarts", 0), p.get("client"), extra.strip(", ")])
+                click.echo(_table(rows, ["  ID", "STATE", "HOST", "PID", "RESTARTS", "JACK CLIENT", "NOTE"]))
             if st.get("connections"):
                 click.echo("\nConnections:")
                 rows = [["  " + c["from"], c["to"], c["state"], c.get("reason") or ""] for c in st["connections"]]
@@ -299,6 +324,12 @@ def register(main: click.Group) -> None:  # noqa: C901 (one place for all comman
             click.echo(f"Playback:    {st.get('playback') or '-'}")
             for key, msg in (st.get("errors") or {}).items():
                 click.echo(f"Problem:     {key}: {msg}")
+        elif k == "PluginHost":
+            click.echo(f"Driver:      {st.get('driver') or d['manifest']['spec'].get('driver')}")
+            click.echo(f"Binary:      {_host_binary(st)}")
+            click.echo(f"Plugins:     {', '.join(st.get('plugins') or []) or 'none running'}")
+            for msg in st.get("problems") or []:
+                click.echo(f"Problem:     {msg}")
         click.echo("\nSpec:")
         click.echo("  " + yaml.safe_dump(d["manifest"].get("spec"), sort_keys=False).replace("\n", "\n  ").rstrip())
         events = d.get("events") or []
@@ -392,12 +423,12 @@ def register(main: click.Group) -> None:  # noqa: C901 (one place for all comman
     @click.option("-o", "--output", type=click.Choice(["text", "json"]), default="text", show_default=True)
     @_socket_option
     def status(output, socket):
-        """Show daemon, JACK, and backend health."""
+        """Show daemon, JACK, and plugin host health."""
         code, st = _call(Client(socket), "GET", "/v1/status")
         if output == "json":
             click.echo(json.dumps(st, indent=2))
             return
-        d, j, b = st.get("daemon", {}), st.get("jack", {}), st.get("backend") or {}
+        d, j = st.get("daemon", {}), st.get("jack", {})
         if st.get("starting"):
             click.echo(f"r7sd:      {d.get('version')} (pid {d.get('pid')}): starting up, try again in a moment")
             return
@@ -408,12 +439,12 @@ def register(main: click.Group) -> None:  # noqa: C901 (one place for all comman
         click.echo(f"JACK:      {jack}")
         hw = st.get("hardware", {}).get("error")
         click.echo(f"Hardware:  {'PipeWire' if not hw else 'UNAVAILABLE: ' + hw}")
-        bk = b.get("backend", "-")
-        if b.get("path"):
-            bk += f" {b.get('version')} at {b['path']}" + (" (patched)" if b.get("patched") else "")
-        click.echo(f"Backend:   {bk}")
-        for p in st.get("problems") or []:
-            click.echo(f"Problem:   {p}")
+        for name, h in (st.get("hosts") or {}).items():
+            label = f"{name} ({h.get('driver')}{', built-in' if h.get('builtin') else ''})"
+            n = len(h.get("plugins") or [])
+            click.echo(f"Host:      {label}: {_host_binary(h)}; {n} plugin(s)")
+            for p in h.get("problems") or []:
+                click.echo(f"Problem:   host/{name}: {p}")
         rig = st.get("activeRig")
         phase = (st.get("rigs", {}).get(rig) or {}).get("phase") if rig else None
         click.echo(f"Active:    {f'Rig/{rig} ({phase})' if rig else 'none'}")

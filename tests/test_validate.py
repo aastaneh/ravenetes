@@ -91,7 +91,7 @@ def test_id_collisions_and_unsupported_formats():
     m = msgs(t1(text))
     assert "plugin id 'scarlett' collides with a Device of the same name" in m
     assert "duplicate plugin id 'a' (also plugins[1])" in m
-    assert "vst3 plugins aren't supported yet; this version hosts LV2 only" in m
+    assert any(x.startswith("the jalv host can't load vst3 plugins, only lv2") for x in m)
 
 
 def test_cycles_self_loops_and_duplicates():
@@ -127,12 +127,20 @@ def test_activerig_and_config_rules():
     text = (
         "apiVersion: r7s/v1\nkind: ActiveRig\nmetadata: {name: a}\nspec: {rig: nope}\n---\n"
         "apiVersion: r7s/v1\nkind: ActiveRig\nmetadata: {name: b}\nspec: {rig: nope}\n---\n"
-        "apiVersion: r7s/v1\nkind: Config\nspec: {backend: mod-host}\n"
+        "apiVersion: r7s/v1\nkind: Config\nspec: {defaultHost: carl}\n"
     )
     ds = t1(text)
     assert "only one ActiveRig allowed; also defined as ActiveRig/a" in msgs(ds)
     assert "no Rig named 'nope'" in msgs(ds, "warning")
-    assert any("mod-host backend isn't implemented" in m for m in msgs(ds, "warning"))
+    assert "no PluginHost named 'carl'" in msgs(ds, "warning")
+    assert "no PluginHost named 'carl'" in msgs(t1(text, strict_refs=True))
+
+
+@pytest.mark.parametrize("field, hint", [("backend", "use defaultHost"), ("display", "moved to PluginHost")])
+def test_moved_config_fields_point_to_their_replacement(field, hint):
+    r = parse(f"apiVersion: r7s/v1\nkind: Config\nspec: {{{field}: auto}}\n")
+    assert not r.report.ok
+    assert any(hint in d.message for d in r.report.diagnostics)
 
 
 @pytest.mark.parametrize(
@@ -200,10 +208,61 @@ def test_local_bundle(tmp_path):
     assert msgs(validate_environment(r, world))[0].endswith("not found (no manifest.ttl)")
 
 
+def host(name, spec):
+    return f"apiVersion: r7s/v1\nkind: PluginHost\nmetadata: {{name: {name}}}\nspec: {spec}\n---\n"
+
+
 def test_native_ui_requests_warn_and_run_headless():
     text = rig(plugins=f"- {{id: amp, lv2: {AMP}, ui: true}}\n- {{id: b, lv2: {AMP}, ui: false}}")
     ws = msgs(t1(text), "warning")
-    assert len(ws) == 1 and "native plugin windows aren't supported yet" in ws[0]
-    cfg = "apiVersion: r7s/v1\nkind: Config\nspec: {display: always}\n"
-    assert any("native plugin windows" in m for m in msgs(t1(cfg), "warning"))
-    assert msgs(t1(cfg.replace("always", "auto")), "warning") == []
+    assert len(ws) == 1 and "can't show plugin windows, so this plugin runs headless" in ws[0]
+    # display: never on the host means "headless on purpose": no warning
+    never = host("jalv", "{driver: jalv, display: never}") + text
+    assert msgs(t1(never), "warning") == []
+
+
+def test_display_always_needs_a_driver_with_windows():
+    ds = t1(host("j", "{driver: jalv, display: always}"))
+    assert any("can't show plugin windows, so display: always" in m for m in msgs(ds))
+    assert msgs(t1(host("j", "{driver: jalv, display: auto}"))) == []
+
+
+def test_host_references_resolve():
+    text = rig(plugins=f"- {{id: amp, lv2: {AMP}, host: jalvx}}").replace("spec:\n", "spec:\n  host: nope\n", 1)
+    ds = t1(text, strict_refs=True)
+    assert "no PluginHost named 'nope'" in msgs(ds)
+    assert "no PluginHost named 'jalvx'; did you mean 'jalv'?" in msgs(ds)
+    # the built-in host always exists, and stored hosts count
+    ok = rig(plugins=f"- {{id: amp, lv2: {AMP}, host: dev}}\n- {{id: b, lv2: {AMP}, host: jalv}}")
+    assert msgs(t1(ok, known=Known(hosts=frozenset({"dev"})), strict_refs=True)) == []
+
+
+def test_host_lookup_order_picks_the_driver_that_checks_formats():
+    vst = "- {id: v, vst3: /usr/lib/vst3/X.vst3}"
+    # rig-level host, then plugin-level override, then Config defaultHost
+    for text in (
+        host("dev", "{driver: jalv}") + rig(plugins=vst).replace("spec:\n", "spec:\n  host: dev\n", 1),
+        host("dev", "{driver: jalv}") + rig(plugins=vst.replace("}", ", host: dev}")),
+        host("dev", "{driver: jalv}") + "apiVersion: r7s/v1\nkind: Config\nspec: {defaultHost: dev}\n---\n"
+        + rig(plugins=vst),
+    ):
+        assert any(m.startswith("host 'dev' (jalv) can't load vst3") for m in msgs(t1(text))), text
+
+
+def test_unimplemented_drivers_are_rejected():
+    for driver in ("carla", "mod-host"):
+        ds = t1(host("x", f"{{driver: {driver}}}"))
+        assert f"the {driver} driver isn't implemented yet; use driver: jalv" in msgs(ds)
+
+
+def test_driver_block_must_match_driver():
+    r = parse(host("x", "{driver: jalv, carla: {process: shared}}"))
+    assert any("'carla' settings only apply to driver: carla" in d.message for d in r.report.diagnostics)
+    assert parse(host("x", "{driver: jalv, jalv: {path: /opt/jalv}}")).report.ok
+
+
+def test_jalv_path_is_deprecated():
+    cfg = "apiVersion: r7s/v1\nkind: Config\nspec: {jalvPath: /opt/jalv}\n"
+    assert any("jalvPath is deprecated" in m for m in msgs(t1(cfg), "warning"))
+    ds = t1(host("jalv", "{driver: jalv}") + cfg)
+    assert any("jalvPath is ignored" in m for m in msgs(ds, "warning"))

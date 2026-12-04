@@ -163,11 +163,11 @@ class DeviceSpec(Model):
 # --- Rig -----------------------------------------------------------------
 
 PLUGIN_FORMATS = ("lv2", "vst3", "clap")
-SUPPORTED_FORMATS = ("lv2",)
 
 
 class PluginSpec(Model):
     id: PluginId
+    host: Name | None = None  # PluginHost; overrides the Rig's host
     lv2: str | None = None
     vst3: str | None = None
     clap: str | None = None
@@ -209,6 +209,7 @@ class Connections(Model):
 
 
 class RigSpec(Model):
+    host: Name | None = None  # PluginHost for plugins that don't set their own
     plugins: list[PluginSpec] = Field(default_factory=list)
     connections: Connections = Field(default_factory=Connections)
 
@@ -220,16 +221,52 @@ class ActiveRigSpec(Model):
     rig: Name
 
 
-class Backend(str, Enum):
-    auto = "auto"
-    jalv = "jalv"
-    mod_host = "mod-host"
-
-
 class Display(str, Enum):
     auto = "auto"
     always = "always"
     never = "never"
+
+
+# --- PluginHost ------------------------------------------------------------
+
+DRIVERS = ("jalv", "carla", "mod-host")
+BUILTIN_HOST = "jalv"  # always exists; a stored PluginHost/jalv replaces it
+
+
+class JalvHostSpec(Model):
+    path: str | None = None  # jalv binary; default: patched build, $R7S_JALV, PATH
+
+
+class CarlaHostSpec(Model):
+    process: Literal["shared", "perPlugin"] = "shared"
+
+
+class ModHostSpec(Model):
+    pass
+
+
+class PluginHostSpec(Model):
+    driver: Literal["jalv", "carla", "mod-host"]
+    # Whether plugins asking for `ui: true` get a native window.
+    display: Display = Display.auto
+    jalv: JalvHostSpec | None = None
+    carla: CarlaHostSpec | None = None
+    mod_host: ModHostSpec | None = Field(default=None, alias="mod-host")
+
+    @model_validator(mode="after")
+    def _block_matches_driver(self) -> PluginHostSpec:
+        for d in DRIVERS:
+            if d != self.driver and getattr(self, d.replace("-", "_")) is not None:
+                raise ValueError(f"'{d}' settings only apply to driver: {d}")
+        return self
+
+    @property
+    def settings(self):
+        """The driver's own block (defaults if not set)."""
+        block = getattr(self, self.driver.replace("-", "_"))
+        if block is None:
+            block = {"jalv": JalvHostSpec, "carla": CarlaHostSpec, "mod-host": ModHostSpec}[self.driver]()
+        return block
 
 
 class LogSpec(Model):
@@ -252,13 +289,30 @@ class UiSpec(Model):
         return v
 
 
+# Fields that left Config, and where they went.
+MOVED_CONFIG_FIELDS = {
+    "backend": "removed: use defaultHost to pick a PluginHost (the built-in one is 'jalv')",
+    "display": "moved to PluginHost spec.display",
+}
+
+
 class ConfigSpec(Model):
-    backend: Backend = Backend.auto
-    display: Display = Display.auto
+    # PluginHost for plugins and rigs that don't set `host:`.
+    default_host: Name | None = Field(default=None, alias="defaultHost")
     plugin_paths: list[str] | None = Field(default=None, alias="pluginPaths")
+    # Deprecated: the built-in jalv host's path. Use PluginHost spec.jalv.path.
     jalv_path: str | None = Field(default=None, alias="jalvPath")
     log: LogSpec = Field(default_factory=LogSpec)
     ui: UiSpec = Field(default_factory=UiSpec)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _moved(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            moved = [f"'{k}' is {MOVED_CONFIG_FIELDS[k]}" for k in MOVED_CONFIG_FIELDS if k in data]
+            if moved:
+                raise ValueError("; ".join(moved))
+        return data
 
 
 # --- envelope ------------------------------------------------------------
@@ -295,6 +349,12 @@ class ActiveRig(_Resource):
     spec: ActiveRigSpec
 
 
+class PluginHost(_Resource):
+    kind: Literal["PluginHost"]
+    metadata: Metadata
+    spec: PluginHostSpec
+
+
 class Config(_Resource):
     kind: Literal["Config"]
     metadata: ConfigMetadata = Field(default_factory=ConfigMetadata)
@@ -305,7 +365,8 @@ KINDS: dict[str, type[_Resource]] = {
     "Device": Device,
     "Rig": Rig,
     "ActiveRig": ActiveRig,
+    "PluginHost": PluginHost,
     "Config": Config,
 }
 
-Resource = Union[Device, Rig, ActiveRig, Config]
+Resource = Union[Device, Rig, ActiveRig, PluginHost, Config]

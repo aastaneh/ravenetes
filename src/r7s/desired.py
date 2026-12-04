@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 
 from .backend.base import InstanceSpec, client_name
 from .endpoints import EndpointError, parse_device_port, parse_endpoint
+from .hosts import default_host, host_for, host_specs
 from .hw.inventory import Hardware
 from .hw.resolve import DeviceResolution
 from .loader import LoadResult
@@ -111,8 +112,14 @@ def compute_desired(
     desired.rig = rig_name
     desired.generation = (generations or {}).get(rig_name)
     rig: Rig = rigs[rig_name].resource
+    hosts = host_specs(resources)
+    fallback = default_host(resources)
 
     for p in rig.spec.plugins:
+        host = host_for(p, rig.spec, fallback)
+        if host not in hosts:
+            desired.errors.append(f"{p.id}: no PluginHost named {host!r}")
+            continue
         if p.format != "lv2":
             desired.errors.append(f"{p.id}: {p.format} plugins aren't supported")
             continue
@@ -146,7 +153,7 @@ def compute_desired(
                 explicit.add(sym)
         # `ui` is accepted but not acted on in v1, so toggling it never restarts a plugin.
         spec = InstanceSpec(
-            id=p.id, uri=p.lv2, bundle=p.bundle,
+            id=p.id, uri=p.lv2, host=host, bundle=p.bundle,
             preset_path=preset.path if preset else None,
             preset_uri=preset.uri if preset and not preset.path else None,
         )

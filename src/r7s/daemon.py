@@ -19,14 +19,15 @@ from urllib.parse import parse_qs, urlparse
 
 from . import __version__
 from .api import Api, dumps
-from .backend.jalv import JalvBackend
+from .backend.base import Backend, BackendError
+from .backend.jalv import JalvBackend, clear_work_tree
 from .config import resolve_plugin_paths
 from .hw import inventory
 from .jackgraph import JackGraph
 from .loader import LoadResult
 from .eventlog import EventLog, choose_sink
 from .midi_cc import CcRouter
-from .schema import UiSpec
+from .schema import PluginHostSpec, UiSpec
 from .hw.uevent import UeventMonitor
 from .ui.server import ParamFeed, UiServer, display_value
 from .lv2.world import PluginWorld
@@ -149,14 +150,17 @@ def make_world(res: LoadResult) -> PluginWorld:
     return PluginWorld.load(paths, extra_bundles=rig_bundles(res))
 
 
-def make_backend(res: LoadResult, work_dir: Path | None = None) -> JalvBackend:
-    cfg = _config(res)
-    return JalvBackend(resolve_plugin_paths((), res).paths, cfg.jalv_path if cfg else None, work_dir)
+def make_backend(name: str, spec: PluginHostSpec, res: LoadResult, state_dir: Path | None = None) -> Backend:
+    """The backend for one PluginHost. Each host gets its own work dir, so a
+    host starting up never clears files under another host's plugins."""
+    work_dir = state_dir / "hosts" / name if state_dir is not None else None
+    if spec.driver == "jalv":
+        return JalvBackend(resolve_plugin_paths((), res).paths, spec.settings.path, work_dir)
+    raise BackendError(f"the {spec.driver} driver isn't implemented yet")
 
 
-def backend_key(res: LoadResult):
-    cfg = _config(res)
-    return (tuple(resolve_plugin_paths((), res).paths), cfg.jalv_path if cfg else None)
+def backend_key(name: str, spec: PluginHostSpec, res: LoadResult):
+    return (spec.model_dump_json(), tuple(resolve_plugin_paths((), res).paths))
 
 
 def _stderr_is_journal() -> bool:
@@ -223,9 +227,12 @@ def main(argv: list[str] | None = None) -> None:
     events = EventLog([sink], echo=_stderr_echo(sink))
     log.info("event log: %s%s", sink.name, f" ({sink.path})" if sink.name == "file" else "")
 
+    # Before per-host work dirs, every jalv ran under <state>/jalv.
+    if (legacy := args.state_dir / "jalv").is_dir():
+        clear_work_tree(legacy)
     reconciler = Reconciler(
         store,
-        make_backend=lambda res: make_backend(res, args.state_dir / "jalv"),
+        make_backend=lambda name, spec, res: make_backend(name, spec, res, args.state_dir),
         make_graph=lambda cb: JackGraph("r7sd", on_change=cb),
         make_world=make_world,
         hw_snapshot=inventory.snapshot,

@@ -37,9 +37,10 @@ PRIORITY_NAMES = {v: k for k, v in PRIORITIES.items()}
 REASON_PRIORITY = {
     **dict.fromkeys(["Crashed", "StartFailed", "ConnectFailed", "DisconnectFailed", "ParameterFailed",
                      "Error", "JackLost", "JackUnavailable", "UiUnavailable"], 3),
-    **dict.fromkeys(["Xrun", "CcUnmapped", "BackendProblem", "DeviceDisconnected", "ApplyRejected"], 4),
+    **dict.fromkeys(["Xrun", "CcUnmapped", "HostProblem", "DeviceDisconnected", "ApplyRejected"], 4),
     **dict.fromkeys(["Applied", "Deleted", "RigActivated", "RigDeactivated", "DeviceConnected",
-                     "SampleRateChanged", "Started", "Stopping", "UiListening"], 5),
+                     "SampleRateChanged", "Started", "Stopping", "UiListening",
+                     "HostChanged"], 5),
     **dict.fromkeys(["ParameterSet", "CcValue", "Hotplug"], 7),
 }
 # "Started"/"Stopped" for plugins are routine; only the daemon's own are notices.

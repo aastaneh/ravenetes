@@ -171,3 +171,23 @@ def test_socket_round_trip(env, tmp_path):
         Client(path, timeout=1).get("/v1/status")
 
 
+
+
+def test_plugin_hosts_are_resources_and_guarded_while_used(env):
+    h, api = env
+    host = "apiVersion: r7s/v1\nkind: PluginHost\nmetadata: {name: dev}\nspec: {driver: jalv}\n"
+    used = BASIC.replace("id: amp,", "id: amp, host: dev,")
+    code, resp = api.apply({"documents": docs(DEVICE + "---" + used)})
+    assert code == 422 and any("no PluginHost named 'dev'" in d["message"] for d in resp["diagnostics"])
+    assert api.apply({"documents": docs(DEVICE + "---\n" + host + "---" + used)})[0] == 200
+    h.sync()
+    code, d = api.get("hosts", "dev")
+    assert code == 200 and d["status"]["plugins"] == ["amp"] and d["status"]["driver"] == "jalv"
+    code, resp = api.delete([{"kind": "host", "name": "dev"}])
+    assert code == 422 and "dangling" in resp["error"]
+    api.apply({"documents": docs(host.replace("{driver: jalv}", "{driver: jalv, display: never}"))})
+    h.sync()
+    reasons = [e["reason"] for e in api.get("host", "dev")[1]["events"]]
+    assert reasons == ["Applied", "Applied", "HostChanged"]
+    code, resp = api.apply({"documents": docs(host.replace("{driver: jalv}", "{driver: carla}"))})
+    assert code == 422 and any("carla driver isn't implemented" in d["message"] for d in resp["diagnostics"])

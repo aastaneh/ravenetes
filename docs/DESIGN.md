@@ -10,8 +10,11 @@ Design settled (2026-11-15). Phases 1 (schema, validation, plugin discovery),
 hardware resolution, CC mapping, discovery tools), 4 (event log, xruns,
 `logs`, `system-check`) and 5 (web UI, hotplug) implemented.
 
-Plugin hosts (the `PluginHost` kind, see below) designed 2026-12-04, not yet
-implemented. Until they are, r7sd always runs plugins in jalv.
+Plugin hosts (the `PluginHost` kind, see below) implemented 2026-12-04 with
+the jalv driver. The carla and mod-host drivers are accepted by the schema
+but rejected by validation until they exist, and the parts of the design
+that only apply to them (shared-process crashes, `NoDisplay`, `HostStarted`)
+come with those drivers.
 
 ## Motivation
 

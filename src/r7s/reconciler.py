@@ -11,6 +11,8 @@ Policy (docs/DESIGN.md):
   (spec or MIDI CC) last sent. Only spec changes are compared against
   `applied`, so CC moves and native-UI tweaks persist until the spec changes.
 - r7s only removes edges it created.
+- One backend per PluginHost. Changing a host's settings restarts only the
+  plugins on that host.
 """
 
 from __future__ import annotations
@@ -23,12 +25,14 @@ from dataclasses import dataclass, field
 
 from .backend.base import Backend, BackendError, Instance, InstanceSpec
 from .desired import Desired, cc_routes, compute_desired
+from .hosts import host_specs
 from .hw.inventory import Hardware
 from .hw.pipewire import PipeWireError
 from .jackgraph import Edge, Graph, GraphError
 from .loader import LoadResult
 from .lv2.world import PluginWorld
 from .eventlog import EventLog
+from .schema import BUILTIN_HOST, PluginHostSpec
 from .store import Store
 
 log = logging.getLogger(__name__)
@@ -64,12 +68,13 @@ class Reconciler:
     def __init__(
         self,
         store: Store,
-        make_backend: Callable[[LoadResult], Backend],
+        make_backend: Callable[[str, PluginHostSpec, LoadResult], Backend],
         make_graph: Callable[[Callable[[], None]], Graph],
         make_world: Callable[[LoadResult], PluginWorld],
         hw_snapshot: Callable[[], Hardware],
         clock: Callable[[], float] = time.monotonic,
-        backend_key: Callable[[LoadResult], object] = lambda r: None,
+        # What counts as a change to a host: a new key rebuilds its backend.
+        backend_key: Callable[[str, PluginHostSpec, LoadResult], object] = lambda name, spec, res: spec,
         make_cc_router: Callable[[Callable[[str, str, float], None]], object] | None = None,
         eventlog: EventLog | None = None,
         make_sink: Callable[[str], object] | None = None,
@@ -89,8 +94,11 @@ class Reconciler:
 
         self.graph: Graph | None = None
         self.graph_error: str | None = None
-        self.backend: Backend | None = None
-        self._backend_cfg: object = object()
+        self.backends: dict[str, Backend] = {}  # PluginHost name -> its backend
+        self._host_keys: dict[str, object] = {}
+        self._host_specs: dict[str, PluginHostSpec] = {}
+        self._host_errors: dict[str, str] = {}  # hosts whose backend couldn't be made
+        self._stored_hosts: set[str] = set()
         self.world: PluginWorld | None = None
         self._world_rev = -1
         self.hw: Hardware | None = None
@@ -245,16 +253,7 @@ class Reconciler:
         revision = self.store.revision
         resources = self.store.as_load_result()
 
-        cfg = self._backend_key(resources)
-        if self.backend is None or cfg != self._backend_cfg:
-            if self.managed:
-                self.event("reconciler", "BackendChanged", "r7sd", "backend settings changed; restarting plugins")
-                for pid in list(self.managed):
-                    self._stop_instance(pid, "backend settings changed")
-            self.backend = self._make_backend(resources)
-            self._backend_cfg = cfg
-            for problem in self.backend.problems():
-                self.event("system", "BackendProblem", self.backend.name, problem)
+        self._sync_hosts(resources)
         self._apply_log_config(resources)
         if self.world is None or self._world_rev != self.store.revision:
             self.world = self._make_world(resources)
@@ -308,7 +307,11 @@ class Reconciler:
             if rec and now < rec.next_attempt:
                 continue
             try:
-                inst = self.backend.start(want.spec, want.launch_params())
+                backend = self.backends.get(want.spec.host)
+                if backend is None:
+                    why = self._host_errors.get(want.spec.host) or "no such PluginHost"
+                    raise BackendError(f"host {want.spec.host!r} is unavailable: {why}")
+                inst = backend.start(want.spec, want.launch_params())
             except BackendError as e:
                 rec = self.crashes.setdefault(pid, CrashRecord())
                 rec.last_error = str(e)
@@ -318,7 +321,8 @@ class Reconciler:
                 continue
             self.managed[pid] = Managed(want.spec, inst, dict(want.params), dict(want.params), now)
             self._last_change = now
-            self.event("plugin", "Started", f"plugin/{pid}", f"{want.spec.uri} (pid {inst.pid})")
+            self.event("plugin", "Started", f"plugin/{pid}",
+                       f"{want.spec.uri} on host {want.spec.host} (pid {inst.pid})")
 
         # 4. parameters
         for pid, m in self.managed.items():
@@ -380,6 +384,59 @@ class Reconciler:
 
         self._publish(resources, desired, graph.ports(), graph.connections(), revision)
 
+    def _sync_hosts(self, resources: LoadResult) -> None:
+        """Make one backend per PluginHost; rebuild a host's backend (and
+        restart only its plugins) when its settings change."""
+        specs = host_specs(resources)
+        self._host_specs = specs
+        self._stored_hosts = {r.name for r in resources.of_kind("PluginHost")}
+        for name in [n for n in self._host_keys if n not in specs]:
+            self._stop_host_plugins(name, f"PluginHost {name} was deleted")
+            self.backends.pop(name, None)
+            self._host_keys.pop(name, None)
+            self._host_errors.pop(name, None)
+        for name, spec in specs.items():
+            key = self._backend_key(name, spec, resources)
+            if name in self._host_keys and self._host_keys[name] == key:
+                continue
+            if name in self._host_keys:
+                n = self._stop_host_plugins(name, f"PluginHost {name} changed; restarting")
+                self.event("host", "HostChanged", f"host/{name}",
+                           "settings changed" + (f"; restarting {n} plugin(s)" if n else ""))
+            self._host_keys[name] = key
+            self.backends.pop(name, None)
+            self._host_errors.pop(name, None)
+            try:
+                backend = self._make_backend(name, spec, resources)
+            except BackendError as e:
+                self._host_errors[name] = str(e)
+                self.event("host", "HostProblem", f"host/{name}", str(e))
+                continue
+            self.backends[name] = backend
+            for problem in backend.problems():
+                self.event("host", "HostProblem", f"host/{name}", problem)
+
+    def _stop_host_plugins(self, host: str, why: str) -> int:
+        pids = [pid for pid, m in self.managed.items() if m.spec.host == host]
+        for pid in pids:
+            self._stop_instance(pid, why)
+        return len(pids)
+
+    def _hosts_status(self) -> dict:
+        out = {}
+        for name, spec in self._host_specs.items():
+            backend = self.backends.get(name)
+            problems = backend.problems() if backend else [self._host_errors.get(name, "not started")]
+            out[name] = {
+                "driver": spec.driver,
+                "builtin": name == BUILTIN_HOST and name not in self._stored_hosts,
+                "display": spec.display.value,
+                "info": backend.info() if backend else None,
+                "problems": problems,
+                "plugins": sorted(pid for pid, m in self.managed.items() if m.spec.host == name),
+            }
+        return out
+
     def _stop_instance(self, pid: str, why: str) -> None:
         m = self.managed.pop(pid, None)
         if m is None:
@@ -414,7 +471,8 @@ class Reconciler:
             for pid, want in desired.plugins.items():
                 m = self.managed.get(pid)
                 rec = self.crashes.get(pid)
-                st = {"uri": want.spec.uri, "client": want.spec.client, "restarts": rec.restarts if rec else 0}
+                st = {"uri": want.spec.uri, "host": want.spec.host, "client": want.spec.client,
+                      "restarts": rec.restarts if rec else 0}
                 if m is not None:
                     up = all(f"{want.spec.client}:{p.symbol}" in ports
                              for p in (want.plugin.ports if want.plugin else [])
@@ -450,11 +508,12 @@ class Reconciler:
                 xruns=self.rig_xruns.get(desired.rig, 0),
                 plugins=plugins, connections=conns, errors=list(desired.errors),
             )
+        hosts = self._hosts_status()
         status = {
             "jack": {"connected": self.graph is not None and self.graph.alive(), "error": self.graph_error},
             "hardware": {"error": self.hw_error},
-            "backend": self.backend.info() if self.backend else None,
-            "problems": self.backend.problems() if self.backend else [],
+            "hosts": hosts,
+            "problems": [f"host/{name}: {p}" for name, h in hosts.items() for p in h["problems"]],
             "activeRig": desired.rig if desired else None,
             "rigs": rigs,
             "devices": devices,

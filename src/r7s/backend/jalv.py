@@ -25,14 +25,22 @@ PATCHED_PREFIX = Path("~/.local/opt/r7s-jalv").expanduser()
 FIXED_VERSION = (1, 8, 2)
 
 
+def _executable(path: str) -> bool:
+    return os.path.isfile(path) and os.access(path, os.X_OK)
+
+
 def find_jalv(configured: str | None = None) -> str | None:
+    """A configured path is used as-is (None if it isn't an executable);
+    otherwise $R7S_JALV, the patched build, then jalv on PATH."""
+    if configured:
+        path = os.path.expanduser(configured)
+        return path if _executable(path) else None
     for cand in (
-        configured,
         os.environ.get("R7S_JALV"),
         str(PATCHED_PREFIX / "bin" / "jalv"),
         shutil.which("jalv"),
     ):
-        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+        if cand and _executable(cand):
             return cand
     return None
 
@@ -67,6 +75,29 @@ def clear_empty_temp_dirs(work_dir: Path) -> list[Path]:
         except OSError:
             pass  # not empty: leave it
     return removed
+
+
+def clear_work_tree(work_dir: Path) -> None:
+    """Clear leftover temp dirs in a work dir and its plugins/<id> dirs, then
+    remove whatever is left empty. Only for dirs no running jalv uses."""
+    clear_empty_temp_dirs(work_dir)
+    plugins = work_dir / "plugins"
+    if plugins.is_dir() and not plugins.is_symlink():
+        for d in plugins.iterdir():
+            if d.is_dir() and not d.is_symlink():
+                clear_empty_temp_dirs(d)
+                try:
+                    d.rmdir()
+                except OSError:
+                    pass
+        try:
+            plugins.rmdir()
+        except OSError:
+            pass
+    try:
+        work_dir.rmdir()
+    except OSError:
+        pass
 
 
 def _fmt(v: float) -> str:
@@ -184,6 +215,7 @@ class JalvBackend:
     name = "jalv"
 
     def __init__(self, plugin_paths: list[str], jalv_path: str | None = None, work_dir: Path | None = None):
+        self.configured = jalv_path
         self.exe = find_jalv(jalv_path)
         # jalv makes a jalvXXXXXX temp dir in its working directory and leaves
         # it behind (even on a clean quit). Each plugin runs in its own
@@ -205,6 +237,8 @@ class JalvBackend:
         self.patched = bool(self.exe and is_patched(self.exe))
 
     def problems(self) -> list[str]:
+        if self.exe is None and self.configured:
+            return [f"jalv path {self.configured} is not an executable file"]
         if self.exe is None:
             return ["jalv not found; install it or build third_party/jalv/build.sh"]
         if not self.patched and (self.version is None or self.version < FIXED_VERSION):

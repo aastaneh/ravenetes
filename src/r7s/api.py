@@ -30,6 +30,7 @@ KIND_ALIASES = {
     "rig": "Rig", "rigs": "Rig",
     "device": "Device", "devices": "Device", "dev": "Device",
     "activerig": "ActiveRig", "activerigs": "ActiveRig",
+    "pluginhost": "PluginHost", "pluginhosts": "PluginHost", "host": "PluginHost", "hosts": "PluginHost",
     "config": "Config", "configs": "Config",
 }
 
@@ -152,6 +153,8 @@ class Api:
             d["status"] = st.get("rigs", {}).get(s.name)
         elif s.kind == "Device":
             d["status"] = st.get("devices", {}).get(s.name)
+        elif s.kind == "PluginHost":
+            d["status"] = st.get("hosts", {}).get(s.name)
         elif s.kind == "ActiveRig":
             d["status"] = {"activeRig": st.get("activeRig")}
         return d
@@ -172,10 +175,12 @@ class Api:
         if s is None:
             return 404, {"error": f"{k}/{name} not found"}
         d = self._with_status(s)
-        obj = f"{k.lower()}/{name}"
+        objs = {f"{k.lower()}/{name}"}
+        if k == "PluginHost":
+            objs.add(f"host/{name}")  # the reconciler's own events about a host
         d["events"] = [
             e.to_dict() for e in self.reconciler.events
-            if e.object == obj
+            if e.object in objs
             or (k == "Rig" and e.rig == name and e.type in ("plugin", "connection", "xrun", "midi"))
         ][-50:]
         return 200, d

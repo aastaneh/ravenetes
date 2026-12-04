@@ -1,4 +1,5 @@
-"""Backend interface: something that runs one plugin instance as a JACK client."""
+"""Driver interface (the r7s equivalent of the CRI): a backend runs plugin
+instances as JACK clients for one PluginHost."""
 
 from __future__ import annotations
 
@@ -18,6 +19,7 @@ class InstanceSpec:
 
     id: str
     uri: str
+    host: str = "jalv"  # PluginHost name: moving a plugin to another host restarts it
     bundle: str | None = None
     ui: bool = False
     # Preset to restore. A file-backed preset is loaded at launch (jalv reads

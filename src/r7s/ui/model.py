@@ -75,7 +75,7 @@ def build_graph(reconciler, store, rig_name: str | None = None) -> dict:
         "jack": status.get("jack"),
         "xruns": status.get("xruns", 0),
         "cpuLoad": status.get("cpuLoad"),
-        "backend": status.get("backend"),
+        "hosts": status.get("hosts"),
         "problems": status.get("problems") or [],
         "midi": status.get("midi"),
         "revision": status.get("revision"),

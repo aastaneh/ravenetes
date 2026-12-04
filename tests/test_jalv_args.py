@@ -119,3 +119,15 @@ def test_nothing_lands_in_the_callers_cwd(tmp_path, monkeypatch):
     inst.stop(timeout=1)
     assert list(caller.iterdir()) == []
     assert b.version == (1, 8, 0)
+
+
+def test_a_configured_path_is_strict(tmp_path, monkeypatch):
+    """A host's explicit jalv path must not silently fall back to another jalv."""
+    from r7s.backend.jalv import JalvBackend, find_jalv
+
+    assert find_jalv(str(tmp_path / "missing")) is None
+    b = JalvBackend([], jalv_path=str(tmp_path / "missing"), work_dir=tmp_path / "work")
+    assert b.problems() == [f"jalv path {tmp_path / 'missing'} is not an executable file"]
+    monkeypatch.setenv("HOME", str(tmp_path))
+    jalv = _pwd_jalv(tmp_path)
+    assert find_jalv("~/" + os.path.relpath(jalv, tmp_path)) == jalv
