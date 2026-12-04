@@ -57,6 +57,14 @@ class FakeInstance:
         self.params[symbol] = value
         self.sets.append((symbol, value))
 
+    def get_state(self) -> str:
+        """Carla's form of a VST3 state; the component is b"state of <id>"."""
+        from ..vstpreset import VstPreset, to_carla  # noqa: PLC0415
+
+        if not self.alive():
+            raise BackendError(f"{self.spec.client} is not running")
+        return to_carla(VstPreset("0" * 32, f"state of {self.spec.id}".encode()))
+
     def set_window(self, open_: bool) -> None:
         if not self.has_window:
             raise BackendError(f"{self.spec.client} has no native window")

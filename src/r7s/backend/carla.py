@@ -212,6 +212,11 @@ class CarlaInstance:
         with self._lock:
             self.window = open_
 
+    def get_state(self) -> str:
+        """Carla's state for this plugin, base64 (vstpreset.from_carla reads it)."""
+        reply = self.helper.request({"op": "getState", "id": self.spec.id})
+        return reply["chunk"]
+
     def stop(self, timeout: float = 2.0) -> None:
         if self.shared:
             if self.alive():
@@ -320,7 +325,8 @@ class CarlaBackend:
         self._instances[spec.id] = inst
         try:
             reply = helper.request({"op": "add", "id": spec.id, "client": spec.client, "uri": spec.uri,
-                                    "format": spec.format, "params": params, "program": spec.preset_label})
+                                    "format": spec.format, "params": params, "program": spec.preset_label,
+                                    "state": spec.preset_path if spec.format == "vst3" else None})
         except BackendError:
             self._instances.pop(spec.id, None)
             if not shared:

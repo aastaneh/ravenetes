@@ -1031,13 +1031,48 @@ r7s asks Carla (`r7s.vst3`):
 - **Ports.** Carla names a VST3's JACK ports `input_N`/`output_N` and one
   `events-in`/`events-out`; r7s uses those as symbols, except MIDI, which is
   `midi_in`/`midi_out` like most LV2 plugins.
-- **Not yet:** VST3 state (`.vstpreset`), values in the plugin's units
-  (Carla's parameter text), and Windows plugins through Carla's Wine bridge.
+- **Presets.** See VST3 presets below.
+- **Not yet:** values in the plugin's units (Carla's parameter text), and
+  Windows plugins through Carla's Wine bridge.
 
 Verified on 2026-12-04 with the distro's ZamVerb.vst3 and Vital.vst3: live
 parameter changes (`master_level` 0.25/0.5/0.75 gave -15/0/+15 dB, ZamVerb's
 -30..+30 dB range), MIDI into Vital, windows, a cable to a jalv plugin, and
 a shared-helper crash restarting both VST3s.
+
+## VST3 presets
+
+A VST3's sound is mostly state, not parameters (Vital's wavetables and
+modulation). r7s keeps it in standard `.vstpreset` files (`r7s.vstpreset`):
+
+- **Format.** The VST3 SDK's PresetFile: a `VST3` header with the
+  processor's class ID, a `Comp` chunk (component state) and an optional
+  `Cont` chunk (controller state), and a chunk list. Files are written in
+  that layout so other hosts open them; files from other hosts load if
+  their class ID matches.
+- **Carla's form.** Carla 2.5 hosts VST3 through JUCE: `get_chunk_data`
+  returns JUCE's `copyXmlToBinary` (`VC2!`, size, XML) with
+  `<IComponent>`/`<IEditController>` in JUCE's MemoryBlock base64.
+  `r7s.vstpreset` converts both ways; the helper loads a preset with
+  `set_chunk_data` before the rig's parameters, and returns state for the
+  `getState` op.
+- **Class ID.** Carla doesn't report it, so the probe reads it from the
+  plugin's factory (`GetPluginFactory`, first `Audio Module Class`) with
+  ctypes, and validation compares it with the preset's.
+- **Where.** Names resolve in `~/.vst3/presets/<Vendor>/<Plugin>/`, then
+  `/usr/local/share/vst3/presets` and `/usr/share/vst3/presets` (the SDK's
+  Linux locations); absolute/`~` paths also work.
+- **Saving.** `r7sctl preset save PLUGIN NAME` → `POST
+  /v1/plugins/{id}/preset`; the reconciler thread fetches the state, and
+  r7sd (running as the user) writes the file. A save never changes the rig.
+- **Parameters with a preset.** The preset's parameter values live inside
+  opaque state, so r7s sends only the rig's explicit values and never
+  resets others to defaults.
+
+Verified on 2026-12-04 with Vital: a rig's `volume: 0.3` saved and then
+loaded through `preset:` without `volume` played at the same level
+(-43.7 dB, against -16.8 dB at the default), and a patch picked in Vital's
+browser (THUNK, an 851 KB state) came back after a restart.
 
 ## Decision log (2026-11-15)
 
@@ -1094,3 +1129,6 @@ a shared-helper crash restarting both VST3s.
 | VST3 parameter names | Symbols derived from parameter names by one shared function in r7sd and the helper |
 | VST3 parameter values | Normalized 0..1, as Carla exposes them; units in the display name |
 | Windows VST3s (e.g. a Windows installer) | Not supported; native Linux builds only |
+| VST3 state | Standard `.vstpreset` files in the SDK's preset folders, converted to and from Carla's JUCE chunk; `preset:` on the plugin |
+| Saving VST3 state | `r7sctl preset save PLUGIN NAME`; r7sd writes the file, the rig is unchanged |
+| Rig parameters with a VST3 preset | Only explicit values are sent; others keep the preset's |

@@ -10,7 +10,9 @@ Protocol: one JSON object per line.
 r7sd -> helper:
     {"op": "add", "id", "client", "uri", "format": "lv2" | "vst3",
      "params": {symbol: value}, "program": label | null, "window": bool}  -> reply
-    (for vst3, "uri" is the bundle's path)
+    (for vst3, "uri" is the bundle's path, and "state" may name a .vstpreset
+     whose state is loaded before "params" are set)
+    {"op": "getState", "id"}                                   -> reply {"chunk"}: Carla's state, base64
     {"op": "set", "id", "symbol", "value"}                     (no reply)
     {"op": "window", "id", "open": bool}                       -> reply
     {"op": "remove", "id"}                                     -> reply
@@ -34,8 +36,10 @@ names with `param_symbols`, so r7sd and the helper agree on them.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
+import platform
 import queue
 import re
 import sys
@@ -118,7 +122,50 @@ def _vst3_symbols(host, cb, pid: int) -> dict[str, int]:
     return dict(zip(param_symbols(names), idx))
 
 
+def vst3_class_id(bundle: str) -> str | None:
+    """The plugin's processor class ID (32 hex chars), straight from its VST3
+    factory: .vstpreset files name it, and Carla doesn't report it."""
+    d = os.path.join(bundle, "Contents", f"{platform.machine()}-linux")
+    try:
+        sos = sorted(f for f in os.listdir(d) if f.endswith(".so"))
+    except OSError:
+        return None
+    if not sos:
+        return None
+    stem = os.path.basename(bundle.rstrip("/"))[: -len(".vst3")] + ".so"
+    try:
+        lib = ctypes.CDLL(os.path.join(d, stem if stem in sos else sos[0]))
+        entry = getattr(lib, "ModuleEntry", None)
+        if entry is not None:
+            entry.restype, entry.argtypes = ctypes.c_bool, [ctypes.c_void_p]
+            entry(None)
+        lib.GetPluginFactory.restype = ctypes.c_void_p
+        factory = lib.GetPluginFactory()
+    except (OSError, AttributeError):
+        return None
+    if not factory:
+        return None
+
+    class PClassInfo(ctypes.Structure):
+        _fields_ = [("cid", ctypes.c_ubyte * 16), ("cardinality", ctypes.c_int32),
+                    ("category", ctypes.c_char * 32), ("name", ctypes.c_char * 64)]
+
+    # IPluginFactory's vtable: queryInterface, addRef, release, getFactoryInfo, countClasses, getClassInfo
+    vtable = ctypes.cast(ctypes.cast(factory, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+    count = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p)(vtable[4])(factory)
+    get_info = ctypes.CFUNCTYPE(ctypes.c_int32, ctypes.c_void_p, ctypes.c_int32, ctypes.POINTER(PClassInfo))(vtable[5])
+    found = None
+    for i in range(count):
+        info = PClassInfo()
+        if get_info(factory, i, ctypes.byref(info)) == 0 and info.category == b"Audio Module Class":
+            found = bytes(info.cid).hex().upper()  # FUID::toString on Linux: bytes in order
+            break
+    ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_void_p)(vtable[2])(factory)  # release
+    return found
+
+
 def probe(path: str) -> int:
+    class_id = vst3_class_id(path)
     cb, host = _load_carla()
     if cb is None:
         send({"error": host})
@@ -146,6 +193,7 @@ def probe(path: str) -> int:
         audio, midi = host.get_audio_port_count_info(0), host.get_midi_port_count_info(0)
         send({
             "name": info["label"] or info["name"], "maker": info["maker"], "category": info["category"],
+            "classId": class_id,
             "hasWindow": bool(info["hints"] & cb.PLUGIN_HAS_CUSTOM_UI),
             "audioIns": audio["ins"], "audioOuts": audio["outs"], "midiIns": midi["ins"], "midiOuts": midi["outs"],
             "params": params,
@@ -230,6 +278,14 @@ def main() -> int:
                 sym = host.get_parameter_info(pid, i)["symbol"]
                 if sym:
                     params[rid][sym] = i
+        if vst3 and c.get("state"):
+            from ..vstpreset import PresetError, read, to_carla  # noqa: PLC0415
+
+            try:
+                host.set_chunk_data(pid, to_carla(read(c["state"])))
+            except PresetError as e:
+                remove(rid)
+                return {"reply": "error", "message": f"preset {c['state']}: {e}"}
         if c.get("program"):
             names = [host.get_program_name(pid, i) for i in range(host.get_program_count(pid))]
             if c["program"] not in names:
@@ -272,6 +328,14 @@ def main() -> int:
                     requested[rid] = bool(c["open"])
                     host.show_custom_ui(index(rid), bool(c["open"]))
                     send({"reply": "ok"})
+            elif op == "getState":
+                rid = c["id"]
+                if rid not in order:
+                    send({"reply": "error", "message": f"{rid} is not loaded"})
+                else:
+                    chunk = host.get_chunk_data(index(rid))
+                    send({"reply": "ok", "chunk": chunk} if chunk else
+                         {"reply": "error", "message": f"Carla returned no state for {rid}"})
             elif op == "remove":
                 if c["id"] in order:
                     remove(c["id"])

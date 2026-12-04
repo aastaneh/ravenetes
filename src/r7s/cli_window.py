@@ -84,6 +84,32 @@ def register(main: click.Group) -> None:
         """Close a plugin's window."""
         _set(plugin, False, socket)
 
+    @main.group()
+    def preset():
+        """Save plugin state as presets (VST3 on Carla hosts)."""
+
+    @preset.command("save")
+    @click.argument("plugin")
+    @click.argument("name")
+    @click.option("--force", is_flag=True, help="Replace a preset with the same name.")
+    @click.option("--path", "path", metavar="FILE", help="Write here instead of the plugin's preset folder.")
+    @_socket_option
+    def preset_save(plugin, name, force, path, socket):
+        """Save PLUGIN's current state (everything set in its window) as preset NAME.
+
+        It goes in ~/.vst3/presets/<Vendor>/<Plugin>/NAME.vstpreset, where other
+        VST3 hosts find it too. Then use it in the rig: preset: NAME
+        """
+        body = {"name": name, "overwrite": force}
+        if path:
+            body["path"] = os.path.abspath(os.path.expanduser(path))
+        code, resp = _call(Client(socket), "POST", f"/v1/plugins/{plugin}/preset", body)
+        if code != 200:
+            _err(resp.get("error", f"HTTP {code}"))
+            sys.exit(1)
+        click.echo(f"Saved {plugin}'s state to {resp['path']}")
+        click.echo(f"To load it when the rig starts, add to {plugin} in the rig:  preset: {json.dumps(resp['preset'])}")
+
     @main.command()
     @_socket_option
     def tray(socket):

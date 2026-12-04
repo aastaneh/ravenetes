@@ -355,9 +355,40 @@ How VST3s differ from LV2 in a rig:
   (VST3's own convention), not dB or Hz. `plugins inspect` shows the unit
   each one controls. CC mappings work the same way.
 - **Ports** are `input_1`, `input_2`, `output_1`, … and `midi_in`.
-- **No presets.** Set state in the plugin's window; it isn't saved in the
-  rig yet.
+- **Presets are `.vstpreset` files** (see below), not LV2 preset labels.
 - **Windows-only plugins don't work.** A VST3 has to be built for Linux.
+
+### Saving a VST3's sound: presets
+
+Much of a synth's sound lives outside its parameters: Vital's wavetables,
+modulation routings, the patch you picked in its browser. To keep it, set
+the sound up in the plugin's window, then save the running plugin's state:
+
+```bash
+r7sctl preset save syn thunk          # syn: the plugin's id in the active rig
+```
+
+That writes a standard `.vstpreset` to
+`~/.vst3/presets/<Vendor>/<Plugin>/thunk.vstpreset` (other VST3 hosts find
+it there too; `--path FILE` puts it elsewhere, `--force` replaces one).
+Then load it whenever the plugin starts:
+
+```yaml
+- id: syn
+  vst3: Vital
+  preset: thunk                 # a name in the plugin's preset folder, or a path to a .vstpreset
+  parameters:
+    volume: 0.6                 # values you set still win over the preset's
+```
+
+- **Parameters you don't set keep the preset's values.** (With no preset,
+  they start at the plugin's defaults.)
+- **Changing `preset:`** restarts only that plugin.
+- **Re-saving over the preset a running plugin uses** doesn't reload it;
+  it already has that state.
+- `.vstpreset` files from other hosts and vendors work too, as long as
+  they're for the same plugin; `validate --live` checks that.
+- `r7sctl plugins inspect vst3:Vital` lists the presets it finds.
 
 The first time r7s sees a VST3 (or after it's upgraded) it loads it once in
 Carla to read its ports and parameters, which takes a second or two; the
@@ -539,6 +570,7 @@ reconcile semantics and why each choice was made, is in
 | `r7sctl status` | daemon, JACK, plugin hosts and web UI at a glance |
 | `r7sctl ui [--open]` | the web UI's address |
 | `r7sctl window list` / `window open\|close NAME` | plugin windows (Carla hosts); live only |
+| `r7sctl preset save PLUGIN NAME` | save a running VST3's state as a `.vstpreset` |
 | `r7sctl tray` | the plugin window tray icon |
 | `r7sctl logs [-f] [-p err] [-u plugin/NAME]` | the event log |
 | `r7sctl system-check` | is everything installed and working? |
@@ -645,8 +677,8 @@ r7s is architecture-independent (Python, plus a jalv you build on the Pi).
 - **Plugin windows need Carla.** On jalv hosts plugins run headless: jalv
   can't show a plugin's own GUI and still take live parameter changes. Run
   the plugin on a `driver: carla` PluginHost instead.
-- **LV2, plus VST3 on Carla hosts.** VST3s take 0–1 parameter values and
-  have no presets; Windows-only plugins don't load. CLAP is reserved in the
+- **LV2, plus VST3 on Carla hosts.** VST3s take 0–1 parameter values;
+  Windows-only plugins don't load. CLAP is reserved in the
   schema; see the roadmap.
 - **PipeWire for hardware.** Under plain jackd, plugins and plugin-to-plugin
   cables work, but hardware connections can't be resolved.
@@ -662,8 +694,8 @@ Planned or under consideration, roughly in priority order:
 
 - **Rig banks and Program Change:** switch rigs (or parameter "Scenes"
   within a rig) from a foot controller's program changes.
-- **VST3 state:** save and restore a VST3's internal state (`.vstpreset`),
-  and parameter values in the plugin's own units.
+- **VST3 parameter values in the plugin's own units** (dB, Hz) instead
+  of 0–1.
 - **CLAP** with a newer Carla, and VST2.
 - **mod-host driver:** a single-process headless engine for small
   devices.

@@ -52,8 +52,8 @@ def test_validation(world):
         "no preset 'Crunchy Rhythm' for this plugin; did you mean 'Crunch Rhythm'?"]
     broken = msgs(t2(rig(plugins=f"- {{id: amp, lv2: {AMP}, preset: 'urn:r7s:test:amp#preset1'}}"), world))
     assert len(broken) == 1 and "can't be read" in broken[0]
-    r = parse(rig(plugins="- {id: v, vst3: /x.vst3, preset: x}"))
-    assert "'preset' only applies to lv2 plugins" in r.report.diagnostics[0].message
+    r = parse(rig(plugins="- {id: v, clap: /x.clap, preset: x}"))
+    assert "'preset' only applies to lv2 and vst3 plugins" in r.report.diagnostics[0].message
 
 
 def test_desired_baseline_and_launch(world):

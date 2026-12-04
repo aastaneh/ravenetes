@@ -367,6 +367,8 @@ def _check_rig_env(r: Loaded, world: PluginWorld, driver_of=lambda p: None) -> l
                 out.append(_d(r, "error", why, (*path, "vst3")))
                 continue
             resolved[p.id] = plugin
+            if p.preset:
+                out.extend(_check_vst3_preset(r, plugin, p.preset, (*path, "preset")))
             if p.ui and not plugin.has_ui:
                 out.append(_d(r, "warning", f"{plugin.name} has no native window; ui: true does nothing",
                               (*path, "ui")))
@@ -453,6 +455,22 @@ def _check_rig_env(r: Loaded, world: PluginWorld, driver_of=lambda p: None) -> l
                            f"'{field}' needs an {direction}; {ep.node}:{port.symbol} is an {port.direction}", fpath)
                     )
     return out
+
+
+def _check_vst3_preset(r: Loaded, plugin: Plugin, ref: str, path) -> list[Diagnostic]:
+    from . import vstpreset  # noqa: PLC0415
+
+    found, why = vstpreset.find(ref, plugin.maker, plugin.name)
+    if found is None:
+        return [_d(r, "error", why, path)]
+    try:
+        preset = vstpreset.read(found)
+    except vstpreset.PresetError as e:
+        return [_d(r, "error", f"preset {ref!r} ({found}): {e}", path)]
+    if plugin.class_id and preset.class_id != plugin.class_id:
+        return [_d(r, "error", f"preset {ref!r} ({found}) is for another plugin (class {preset.class_id}, "
+                   f"{plugin.name} is {plugin.class_id})", path)]
+    return []
 
 
 def _check_carla_ports(r: Loaded, plugin: Plugin, path) -> list[Diagnostic]:

@@ -57,12 +57,14 @@ class Managed:
 
 @dataclass
 class WindowRequest:
-    """Open or close a plugin's window on behalf of the tray or r7sctl.
+    """A request about a running plugin from the API (tray, r7sctl): open or
+    close its window, or (kind "state") fetch its state for a preset.
     Served on the reconciler thread; the caller waits on `done`."""
 
     plugin: str
-    open: bool
+    open: bool | None
     source: str
+    kind: str = "window"
     done: threading.Event = field(default_factory=threading.Event)
     result: tuple[int, dict] = (500, {"error": "not served"})
 
@@ -453,6 +455,31 @@ class Reconciler:
                 req.result = (500, {"error": str(e)})
             req.done.set()
 
+    def request_state(self, plugin: str, timeout: float = 30.0) -> tuple[int, dict]:
+        """A running VST3's state (Carla's form) and what a preset file needs
+        to know about the plugin. Called from API threads."""
+        req = WindowRequest(plugin, None, "api", kind="state")
+        with self.lock:
+            self._window_requests.append(req)
+        self.poke()
+        if not req.done.wait(timeout):
+            return 504, {"error": "r7sd didn't get to the request in time"}
+        return req.result
+
+    def _state_request(self, want, m: Managed) -> tuple[int, dict]:
+        plugin = want.plugin
+        get_state = getattr(m.instance, "get_state", None)
+        if plugin is None or plugin.format != "vst3" or get_state is None:
+            what = plugin.format if plugin else "this"
+            return 409, {"error": f"{m.spec.id}: saving presets works for VST3 plugins on Carla hosts, "
+                         f"not {what} plugins on host {m.spec.host}"}
+        try:
+            chunk = get_state()
+        except (BackendError, KeyError) as e:
+            return 500, {"error": f"{m.spec.id}: can't get its state: {e}"}
+        return 200, {"plugin": m.spec.id, "chunk": chunk, "name": plugin.name, "maker": plugin.maker,
+                     "classId": plugin.class_id}
+
     def _window_request(self, req: WindowRequest, desired: Desired | None) -> tuple[int, dict]:
         if desired is None:
             return 503, {"error": f"JACK is unavailable: {self.graph_error}"}
@@ -463,6 +490,8 @@ class Reconciler:
         m = self.managed.get(req.plugin)
         if m is None:
             return 409, {"error": f"{req.plugin} isn't running"}
+        if req.kind == "state":
+            return self._state_request(want, m)
         state, note = self._window_state(want, m)
         if state == "unsupported":
             return 409, {"error": f"{req.plugin}: {note}"}

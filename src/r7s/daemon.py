@@ -94,6 +94,8 @@ def make_handler(api: Api):
                 if method == "POST" and parts == ["delete"]:
                     b = self._body()
                     return self._send(*api.delete(b.get("refs") or [], bool(b.get("dryRun"))))
+                if method == "POST" and len(parts) == 3 and parts[0] == "plugins" and parts[2] == "preset":
+                    return self._send(*api.save_preset(parts[1], self._body()))
                 if method == "POST" and len(parts) == 3 and parts[0] == "plugins" and parts[2] == "window":
                     return self._send(*api.window(parts[1], self._body()))
                 if method == "GET" and len(parts) == 2 and parts[0] == "snapshot":

@@ -207,8 +207,14 @@ def plugins_inspect(uri, output, plugin_paths, no_cache) -> None:
     world = _world(plugin_paths, no_cache)
     plugin = _lookup(world, uri)
     presets = world.presets_for(plugin.uri)
+    vst3_presets = {}
+    if plugin.format == "vst3":
+        from . import vstpreset  # noqa: PLC0415
+
+        vst3_presets = vstpreset.available(plugin.maker, plugin.name)
     if output == "json":
-        click.echo(json.dumps({**plugin.to_dict(), "presets": [p.to_dict() for p in presets]}, indent=2))
+        extra = [{"label": k, "path": str(v)} for k, v in vst3_presets.items()]
+        click.echo(json.dumps({**plugin.to_dict(), "presets": [p.to_dict() for p in presets] + extra}, indent=2))
         return
     if output == "yaml":
         click.echo(yaml.safe_dump(plugin.to_dict(), sort_keys=False), nl=False)
@@ -223,6 +229,12 @@ def plugins_inspect(uri, output, plugin_paths, no_cache) -> None:
     if plugin.format != "vst3":
         click.echo(f"Bundle:    {plugin.bundle}")
     click.echo(f"Native UI: {', '.join(plugin.ui_types) or 'none'}")
+    if vst3_presets:
+        click.echo("\nPresets (use as  preset: <name>):")
+        for k, v in vst3_presets.items():
+            click.echo(f"  {k}  {v}")
+    elif plugin.format == "vst3":
+        click.echo("\nPresets:   none yet (save one with `r7sctl preset save <plugin-id> <name>`)")
     if presets:
         click.echo("\nPresets (use as  preset: <label or URI>):")
         for p in presets:

@@ -5,8 +5,10 @@ plugin's window; the uri "urn:fail" fails to load; R7S_FAKE_FATAL=1 fails at
 startup like a missing JACK server.
 """
 
+import base64
 import json
 import os
+import struct
 import sys
 
 loaded: dict[str, dict] = {}
@@ -31,7 +33,10 @@ for line in sys.stdin:
         if c["uri"] == "urn:fail":
             send({"reply": "error", "message": "cannot load urn:fail"})
             continue
-        loaded[c["id"]] = {"params": dict(c.get("params") or {}), "program": c.get("program")}
+        if c.get("state") and not os.path.exists(c["state"]):
+            send({"reply": "error", "message": f"preset {c['state']}: can't read it"})
+            continue
+        loaded[c["id"]] = {"params": dict(c.get("params") or {}), "program": c.get("program"), "state": c.get("state")}
         send({"reply": "ok", "name": c["client"], "hasWindow": True,
               "env": {"LV2_PATH": os.environ.get("LV2_PATH")}})
     elif op == "set":
@@ -44,6 +49,20 @@ for line in sys.stdin:
     elif op == "window":
         send({"reply": "ok"})
         send({"event": "window", "id": c["id"], "open": c["open"], "crashed": False})
+    elif op == "getState":
+        # Carla's form of a VST3 state whose component bytes are b"state of <id>"
+        comp = f"state of {c['id']}".encode()
+        acc = n = 0
+        enc = []
+        T = ".ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+"
+        for b in comp:
+            acc |= b << n; n += 8
+            while n >= 6:
+                enc.append(T[acc & 63]); acc >>= 6; n -= 6
+        if n:
+            enc.append(T[acc & 63])
+        xml = f"<VST3PluginState><IComponent>{len(comp)}.{''.join(enc)}</IComponent></VST3PluginState>".encode() + b"\0"
+        send({"reply": "ok", "chunk": base64.b64encode(b"VC2!" + struct.pack("<I", len(xml)) + xml).decode()})
     elif op == "remove":
         loaded.pop(c["id"], None)
         send({"reply": "ok"})

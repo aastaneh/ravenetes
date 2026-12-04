@@ -185,8 +185,8 @@ class PluginSpec(Model):
             raise ValueError("set exactly one plugin format: 'lv2', 'vst3', or 'clap'")
         if self.bundle is not None and self.lv2 is None:
             raise ValueError("'bundle' only applies to lv2 plugins")
-        if self.preset is not None and self.lv2 is None:
-            raise ValueError("'preset' only applies to lv2 plugins")
+        if self.preset is not None and self.lv2 is None and self.vst3 is None:
+            raise ValueError("'preset' only applies to lv2 and vst3 plugins")
         return self
 
     @property

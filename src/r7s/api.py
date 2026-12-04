@@ -213,6 +213,38 @@ class Api:
         source = str(body.get("source") or "the API")[:40]
         return self.reconciler.request_window(plugin, body["open"], source)
 
+    def save_preset(self, plugin: str, body: dict) -> tuple[int, dict]:
+        """Save a running VST3's state as a .vstpreset, by name in the
+        plugin's preset folder (or at an absolute `path`)."""
+        from . import vstpreset  # noqa: PLC0415
+
+        name, path = body.get("name"), body.get("path")
+        if not isinstance(name, str) or not name.strip():
+            return 400, {"error": "body needs 'name': the preset's name"}
+        code, st = self.reconciler.request_state(plugin)
+        if code != 200:
+            return code, st
+        if not st.get("classId"):
+            return 409, {"error": f"r7s couldn't read {st['name']}'s class ID, which a .vstpreset needs"}
+        try:
+            if path:
+                target = Path(os.path.expanduser(path))
+                if not target.is_absolute():
+                    return 400, {"error": f"path {path!r} must be absolute"}
+            else:
+                target = vstpreset.user_preset_path(st.get("maker"), st["name"], name)
+            if target.exists() and not body.get("overwrite"):
+                return 409, {"error": f"{target} already exists; overwrite it with --force", "path": str(target)}
+            preset = vstpreset.from_carla(st["chunk"], st["classId"])
+            vstpreset.write(target, preset)
+        except vstpreset.PresetError as e:
+            return 500, {"error": str(e)}
+        except OSError as e:
+            return 500, {"error": f"can't write {target}: {e.strerror or e}"}
+        ref = name if not path else str(target)
+        self.reconciler.event("plugin", "PresetSaved", f"plugin/{plugin}", f"state saved to {target}")
+        return 200, {"plugin": plugin, "path": str(target), "preset": ref, "bytes": len(preset.component)}
+
     def events(self, since: float = 0.0) -> tuple[int, dict]:
         return 200, {"events": [e.to_dict() for e in self.reconciler.events if e.time > since],
                      "backend": self.reconciler.log.backend}

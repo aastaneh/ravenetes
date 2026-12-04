@@ -30,7 +30,7 @@ from .lv2.model import Plugin, Port
 
 log = logging.getLogger(__name__)
 
-PROBE_VERSION = 1  # bump when the probe's output or the conversion changes
+PROBE_VERSION = 2  # bump when the probe's output or the conversion changes
 PROBE_TIMEOUT = 60.0
 # Carla's PluginCategory values (carla_backend.py), for `plugins inspect`.
 CATEGORIES = {1: "Synth", 2: "Delay", 3: "EQ", 4: "Filter", 5: "Distortion", 6: "Dynamics",
@@ -162,6 +162,7 @@ def to_plugin(bundle: Path, d: dict) -> Plugin:
             minimum=p["min"], maximum=p["max"], properties=props)
     category = CATEGORIES.get(d.get("category") or 0)
     return Plugin(uri=str(bundle), name=d["name"], bundle=str(bundle), format="vst3",
+                  maker=d.get("maker") or None, class_id=d.get("classId"),
                   classes=[category] if category else [], ui_types=["vst3"] if d.get("hasWindow") else [],
                   ports=ports)
 
