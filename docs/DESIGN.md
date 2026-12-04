@@ -14,7 +14,8 @@ Plugin hosts (the `PluginHost` kind, see below) implemented 2026-12-04 with
 the jalv driver. The carla and mod-host drivers are accepted by the schema
 but rejected by validation until they exist, and the parts of the design
 that only apply to them (shared-process crashes, `NoDisplay`, `HostStarted`)
-come with those drivers.
+come with those drivers. The Carla spike passed on 2026-12-04 (see Execution
+modes); the Carla driver is next, then the desktop tray and window API.
 
 ## Motivation
 
@@ -203,21 +204,31 @@ spec:
   windows. It sits on the host because whether a screen exists is a
   property of the machine and host, not of the rig: the same rig can run
   with windows on a laptop and headless on a Pi.
-  - A plugin asks for its window with `ui: true`. `display` decides whether
-    that request is honoured.
-  - `auto` (default): open requested windows when a graphical session is
-    reachable (`$WAYLAND_DISPLAY` or `$DISPLAY`). Otherwise run those
-    plugins headless and log one `NoDisplay` event for the host.
-  - `always`: requested windows are required. With no graphical session,
-    the plugins still run headless, but the host reports a `NoDisplay`
-    problem, so the rig shows `Degraded`.
-  - `never`: always headless, and `ui: true` is ignored without a warning.
-    Use it on a headless box that shares rigs with a desktop.
+  - **`ui: true` on a plugin means "open its window when it starts".** It
+    doesn't decide whether a plugin *may* have a window: any plugin on a
+    host whose driver has windows, and whose `display` isn't `never`, can be
+    opened later from the tray or `r7sctl window open` (see Desktop tray).
+  - `auto` (default): windows open when a graphical session is reachable
+    (`$WAYLAND_DISPLAY` or `$DISPLAY`). Otherwise plugins run headless and
+    the host logs one `NoDisplay` event.
+  - `always`: a graphical session is required. Without one the plugins
+    still run headless, but the host reports a `NoDisplay` problem, so the
+    rig shows `Degraded`.
+  - `never`: always headless. `ui: true` is ignored without a warning, and
+    windows can't be opened from the tray or CLI either. Use it on a
+    headless box that shares rigs with a desktop.
   - It's a common field, not part of a driver block, so every driver with
     native UIs reads it the same way. Setting `always` on a host whose
     driver has no UIs (jalv, mod-host) is a validation error. `auto` and
     `never` are always accepted.
-  - Changing `display` restarts that host's plugins that have `ui: true`.
+  - On drivers with windows, `ui` and `display` are applied live: r7s
+    opens or closes the window and never restarts the plugin for it.
+  - **Window state works like a knob** (see Drift policy): the YAML sets
+    where it starts, and you change it live. r7s opens a window when the
+    plugin starts with `ui: true`, or when an apply changes `ui` or
+    `display` so that it should be open. A window you close (its × button,
+    the tray, or `r7sctl window close`) stays closed, and r7s logs
+    `WindowClosed`. Reopen it from the tray or with `r7sctl window open`.
 - **Built-in default.** r7sd always has an implicit `PluginHost/jalv`
   (driver `jalv`, default settings), so a simple rig needs no PluginHost at
   all. Applying a PluginHost named `jalv` replaces the built-in one.
@@ -240,7 +251,7 @@ checks each plugin against its host's driver.
 | Driver | Process model | Formats | Native UI | Presets | Status |
 |---|---|---|---|---|---|
 | `jalv` | one process per plugin | LV2 | no (see Execution modes) | yes | implemented |
-| `carla` | shared or per plugin (`process:`) | LV2, VST2, VST3, CLAP | yes | to be decided | planned |
+| `carla` | shared or per plugin (`process:`) | LV2, VST2, VST3 (CLAP needs a newer Carla than Ubuntu's 2.5.10) | yes | yes, as Carla programs | planned; spike passed |
 | `mod-host` | one shared process | LV2 | no | to be decided | planned |
 
 **Driver interface** (`r7s.backend`), the r7s equivalent of the CRI:
@@ -262,7 +273,7 @@ checks each plugin against its host's driver.
 
 - **One backend per PluginHost.** The reconciler keeps a map from host name
   to backend. Changing one PluginHost's spec restarts only the plugins on that
-  host.
+  host, except `display`, which drivers with windows apply live.
 - **The host is part of a plugin's identity.** Moving a plugin to another
   host stops it on the old one and starts it on the new one. Other plugins
   keep running.
@@ -297,7 +308,7 @@ spec:
     - id: verb
       lv2: "urn:zamaudio:ZamVerb"
       bundle: ./plugins/ZamVerb.lv2         # optional, relative to this file
-      ui: false                             # native window; needs a host whose driver has UIs
+      ui: false                             # true: open its window at start (hosts with windows)
     - id: cab
       vst3: "..."                           # placeholder ID
       host: carla                           # per-plugin PluginHost override
@@ -428,6 +439,7 @@ spec:
     are re-cabled.
   - A changed URI, bundle or host restarts that one plugin.
   - A changed PluginHost spec restarts only the plugins on that host.
+    `display` is the exception: on drivers with windows it's applied live.
   - Parameter changes are sent live.
 
 ### Drift policy
@@ -497,6 +509,10 @@ or browser is also using the audio stack.
   | `POST /v1/diff` | What an apply would change |
   | `POST /v1/delete` | Delete (`{refs, dryRun}`) |
   | `GET /v1/snapshot/{rig}` | The active rig with live values |
+  | `POST /v1/plugins/{id}/window` | Open or close a plugin's window (`{open: true\|false}`); live state only, nothing is stored |
+
+  `/v1/status` reports each plugin's `window`: `open`, `closed`, or
+  `unsupported` (its host has no windows, or `display: never`).
 
   The client sends each document with its source file and a line map, so
   server-side diagnostics still point at `file:line`. File-relative
@@ -621,6 +637,11 @@ r7sctl midi sniff --timeout 30s             # summary of every CC you touched
 # Observability (phase 4)
 r7sctl logs [-f] [--since ...] [-u plugin/amp] [-p err] [-t xrun] [-o json]
 r7sctl system-check [-o json]
+
+# Plugin windows (with the Carla driver)
+r7sctl window list                          # every plugin: open / closed / unsupported
+r7sctl window open|close PLUGIN             # live only; the YAML is unchanged
+r7sctl tray                                 # the desktop tray (see Desktop tray)
 ```
 
 Every discovery and diagnostic command supports `-o json`.
@@ -632,10 +653,57 @@ Every discovery and diagnostic command supports `-o json`.
   a validation warning; r7s never asks jalv for a UI. On jalv, `ui` isn't
   part of an instance's identity, so toggling it never restarts a plugin.
 - **Native windows come with the Carla driver (v2).** Carla hosts every UI
-  type and stays remotely controllable. A plugin gets a window by setting
-  `ui: true` and running on a Carla PluginHost whose `display` allows it.
+  type and stays remotely controllable. Any plugin on a Carla PluginHost
+  whose `display` allows it can have a window: opened at start with
+  `ui: true`, or later from the tray or `r7sctl window open`.
   mod-host, also v2, is the single-process headless alternative for small
   devices.
+- **Carla spike result (2026-12-04).** Tested with the distro package
+  (Ubuntu 26.04, Carla 2.5.10) under PipeWire. As with jalv, every result was
+  verified by measuring audio with a JACK client (a sine through ZamVerb at
+  wet/dry 0, level read back after the plugin settles).
+  - **No custom build.** Unlike jalv, r7s doesn't drive a Carla frontend.
+    The package ships Carla's engine as a library
+    (`/usr/lib/carla/libcarla_standalone2.so`) and Carla's own Python
+    bindings (`/usr/share/carla/carla_backend.py`, standard-library `ctypes`
+    only, no Qt). The driver is an r7s helper process that loads the library
+    and takes line commands on stdin, the same contract as jalv. A bug would
+    be in our helper, not something to patch in Carla.
+  - **One JACK client per plugin, even in a shared process.** In Carla's
+    multiple-clients engine mode, each plugin registers its own JACK client
+    under the name r7s gives it (`r7s-<id>`). No extra engine client
+    appears. So `process: shared` means one helper per host and
+    `perPlugin` means one helper per plugin, and JACK looks the same either
+    way.
+  - **Live parameters work:** master 0, -10, -20 and +6 dB measured -23,
+    -33, -43 and -17 dB (the sine is -23 dB). A change takes a moment to
+    settle, because the plugin smooths it.
+  - **Windows work and stay controllable,** which jalv couldn't do.
+    `show_custom_ui` opened a real ZamVerb X11 window. Parameter changes
+    stayed exact while it was open. Closing it with the window manager's
+    close button fired a `UI_STATE_CHANGED` callback (value 0); parameters
+    kept working, and the window could be reopened. Hence the "a window you
+    close stays closed" rule above: r7s learns of the close and respects it.
+  - **Stopping is clean:** removing the plugins and closing the engine took
+    under 0.1s, with or without a window open. Windows and JACK clients were
+    gone afterwards.
+  - **Port names differ from jalv.** Carla names JACK ports by the LV2 port
+    *name* (`Input L`), not the *symbol* (`in_l`) that rigs use, and adds
+    `events-in`/`events-out` ports. The driver maps symbols to names from
+    the TTL metadata r7s already parses, so endpoints in YAML don't depend
+    on the host. Validation must reject a plugin whose port names collide.
+  - **Presets are Carla programs.** Carla lists a plugin's LV2 presets as
+    programs, and loading one restored its values. The driver picks the
+    program whose label matches the preset r7s resolved (by label or URI).
+  - **A shared process dies as a unit.** SIGKILL of the helper removed
+    every plugin's JACK client at once, which is the `HostCrashed` case in
+    the runtime model.
+  - **Threading:** every Carla call happens on the helper's main thread,
+    which also runs `engine_idle()` about every 30ms. Window events and
+    callbacks depend on that idle loop. A reader thread only queues stdin
+    commands.
+  - **Not yet tested:** VST3 plugins, GTK-based plugin windows, a single
+    plugin crashing inside a shared process, and Wayland sessions.
 - **jalv spike result (2026-11-15).** r7sd drives the console `jalv` over
   stdin: `set SYMBOL VALUE` for live changes, `-c SYM=VAL` for launch values,
   and `quit` to stop. Findings, all verified by measuring the audio output
@@ -678,7 +746,7 @@ the rig active at the time, and optional fields.
 | Type | Reasons |
 |---|---|
 | `xrun` | `Xrun`: delay (µs), DSP load, burst count. Xruns within 1.5s of r7s starting or stopping a plugin or re-cabling are marked "during a graph change", because PipeWire reconfiguring its graph often costs a cycle and isn't a sign of overload. |
-| `plugin` | `Started`, `Stopped`, `Crashed`, `StartFailed`, `ParameterSet` (debug), `ParameterFailed` |
+| `plugin` | `Started`, `Stopped`, `Crashed`, `StartFailed`, `ParameterSet` (debug), `ParameterFailed`, `WindowOpened`, `WindowClosed` (by r7s or by the user) |
 | `connection` | `Connected`, `Restored`, `Disconnected`, `ConnectFailed`, `DisconnectFailed` |
 | `device` | `DeviceConnected`, `DeviceDisconnected` (Device presence, audio or MIDI), `SampleRateChanged` |
 | `midi` | `CcUnmapped` (a mapping can't be routed), `CcValue` (opt-in: `Config.spec.log.midiCC: true`, debug) |
@@ -828,6 +896,51 @@ offline Pi at a gig.
   - phones get a normal scrolling page
   - light and dark follow the system setting
 
+## Desktop tray
+
+A small tray icon for desktop sessions: it lists the active rig's plugins
+and opens or closes their windows. It's a client of the r7sd API, like
+`r7sctl` and the web UI, and it changes only live window state, never the
+YAML.
+
+```
+ [r7s icon: green Ready, yellow Progressing, red Degraded]
+ ├─ Rig: beatstep-303 (Ready)
+ ├─ ───────────────
+ ├─ ☑ synth                      ← window open; click to close
+ ├─ ☐ verb                       ← click to open
+ ├─   amp  (headless: jalv)      ← greyed out: its host has no windows
+ ├─ ───────────────
+ ├─ Open web UI
+ └─ Quit tray
+```
+
+- **Why a tray:** once you close a plugin's window, you need a way back to
+  it that doesn't mean editing YAML twice or restarting the plugin (which
+  cuts its audio). `r7sctl window open` does the same from a terminal.
+- **Toolkit:** Qt's `QSystemTrayIcon`, via the system's PyQt5. It speaks the
+  D-Bus StatusNotifierItem protocol (KDE, GNOME with Ubuntu's AppIndicator
+  extension) and falls back to the X11 tray protocol (i3bar, XFCE).
+- **Why the system's PyQt5:** windows only exist on Carla hosts, and the
+  distro Carla package already depends on `python3-pyqt5`. So any machine
+  where the tray is useful already has Qt, and r7s doesn't need a 60–200 MB
+  pip dependency.
+- **Running it:** `r7sctl tray` runs the tray under `/usr/bin/python3`,
+  because r7s's own virtualenv can't see system packages. The tray module
+  imports only the standard library, PyQt5 and r7s's API client, so the
+  client must not import the daemon or anything with third-party
+  dependencies.
+- **Starting it with the session:** `exec --no-startup-id r7sctl tray` in
+  an i3 config, or an XDG autostart entry
+  (`~/.config/autostart/r7s-tray.desktop`) on other desktops.
+- **Staying current:** it refreshes from `/v1/status` every second or two.
+  The Carla helper reports windows closed with their × button, so the
+  checkmarks stay accurate. If r7sd isn't running, the icon shows that and
+  the menu says so.
+- **Not in the tray:** anything that changes the rig (switching rigs,
+  parameters). Those stay in YAML; the tray is for windows and a glance at
+  health.
+
 ## Hotplug
 
 - **Source:** r7sd listens to kernel uevents on a netlink socket
@@ -848,6 +961,18 @@ offline Pi at a gig.
 - System deps: `pipewire-jack` (or `jackd`) and a jalv with working console
   `set` (≥ 1.8.2, or the patched build in `third_party/jalv/`). `mod-host` and
   `lilv-utils` are optional.
+- **Carla is optional,** needed only for a `driver: carla` PluginHost. The
+  distro packages are enough; r7s doesn't need its own build:
+
+  ```bash
+  sudo apt install carla python3-pyqt5   # Carla's engine and the system Qt for the tray
+  ```
+
+  Ubuntu 26.04 ships Carla 2.5.10. `python3-pyqt5` is already a dependency
+  of `carla`; it's listed so the tray's requirement is explicit. Both pull
+  in Qt5, so headless machines without a Carla host shouldn't need them.
+  The README gets these instructions when the Carla driver lands, and
+  `system-check` checks both whenever a Carla PluginHost is applied.
 - Architecture-agnostic: x86_64, ARM64, ARM32, anywhere Linux + JACK runs.
 
 ## AI-assisted authoring
@@ -910,6 +1035,16 @@ offline Pi at a gig.
 | Driver capabilities | Declared in driver code (formats, UI, presets); validation checks plugins against them |
 | Config `backend` | Removed (it never chose anything); replaced by `defaultHost` |
 | Config `jalvPath` | Deprecated; becomes `PluginHost.spec.jalv.path` |
-| Config `display` | Moved to `PluginHost.spec.display` (common field, not per driver); a plugin's `ui: true` requests a window, the host's `display` decides |
+| Config `display` | Moved to `PluginHost.spec.display` (common field, not per driver); the host's `display` decides whether windows are possible |
 | Shared-process hosts | An instance may be a slot in a shared process; a host crash is one event and one restart |
 | Naming | `PluginHost` / `host:` / `driver:`, not "backend" (the audio term, and no clash with `log.backend`) |
+| Carla build | The distro package (2.5.10); r7s drives Carla's engine library from its own helper, so nothing to patch |
+| Carla process model | Multiple-clients engine mode: one JACK client per plugin (`r7s-<id>`) in both `shared` and `perPlugin` |
+| Carla port names | Map LV2 symbols to Carla's name-based ports from TTL metadata; YAML endpoints don't change |
+| Carla presets | Loaded as Carla programs, matched by label |
+| CLAP | Not in Carla 2.5.10; needs a newer Carla, later |
+| A window the user closes | Stays closed; reopened from the tray or `r7sctl window open`, or when an apply changes `ui`/`display` |
+| Meaning of `ui: true` | Open the window at start; any plugin on a host with windows (not `display: never`) can be opened later |
+| Getting a window back | A desktop tray (`r7sctl tray`) listing plugins, plus `r7sctl window open/close` on the same API |
+| Tray toolkit | Qt `QSystemTrayIcon` from the system's PyQt5 (a Carla dependency), run under `/usr/bin/python3`; no pip Qt |
+| `ui` / `display` changes on drivers with windows | Applied live; no restart |
