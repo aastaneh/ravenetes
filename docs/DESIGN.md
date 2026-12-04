@@ -10,6 +10,9 @@ Design settled (2026-11-15). Phases 1 (schema, validation, plugin discovery),
 hardware resolution, CC mapping, discovery tools), 4 (event log, xruns,
 `logs`, `system-check`) and 5 (web UI, hotplug) implemented.
 
+Plugin hosts (the `PluginHost` kind, see below) designed 2026-12-04, not yet
+implemented. Until they are, r7sd always runs plugins in jalv.
+
 ## Motivation
 
 - MOD/modep only runs on ARM32 (Blokas Pi hardware).
@@ -37,7 +40,7 @@ state store  (~/.local/state/r7s/: desired resources, last-applied)
 reconciler  (diff desired vs. observed → minimal action plan)
       │
       ▼
-backend: jalv (v1) | mod-host (later) | carla (later, VST3/CLAP)
+plugin hosts, picked per plugin by PluginHost: jalv (v1) | carla | mod-host (later)
       │
       ▼
 JACK API (PipeWire's JACK via pw-jack, or jackd)
@@ -49,7 +52,7 @@ audio + MIDI hardware
 - `r7sctl`: the CLI. Discovery and offline validation run locally. Commands
   that change state talk to `r7sd`.
 - `r7sd`: the daemon, run as a systemd user unit. It owns the state store,
-  the reconciler, the backend processes, its own JACK client (for connection
+  the reconciler, the plugin host processes, its own JACK client (for connection
   management and MIDI CC mapping), the event log, and the web UI.
 - Remote use goes over ssh: `ssh pi r7sctl apply -f - < rig.yaml`.
 
@@ -156,6 +159,119 @@ no Device object for it.
 You can reference hardware inline without an alias: `usb/1235:8210/capture_l`
 or `pci/8086:a171/playback_1`.
 
+### PluginHost
+
+How plugins are run. A PluginHost names a configured **driver** (the program
+that loads plugins). Rigs refer to it by name, the way a pod refers to a
+Kubernetes `RuntimeClass`, and the driver code implements one interface, the
+way container runtimes implement the CRI.
+
+```yaml
+apiVersion: r7s/v1
+kind: PluginHost
+metadata:
+  name: jalv
+spec:
+  driver: jalv                 # jalv | carla | mod-host
+  jalv:                        # optional; settings for this driver only
+    path: ~/.local/opt/r7s-jalv/bin/jalv
+---
+apiVersion: r7s/v1
+kind: PluginHost
+metadata:
+  name: carla
+spec:
+  driver: carla
+  display: auto                # auto | always | never; only for drivers with native UIs
+  carla:
+    process: shared            # shared (one Carla for all its plugins) | perPlugin
+```
+
+- **Machine-specific, like Device.** A Device hides hardware IDs behind an
+  alias that rigs use. A PluginHost does the same for binaries, paths and
+  process settings. A rig says `host: carla`, and each machine defines what
+  `carla` means there. Keep PluginHosts in a per-machine file next to the
+  Devices.
+- **The driver block matches the driver.** `spec.<driver>` is optional, and
+  setting a block for a different driver is an error. Several PluginHosts
+  can share a driver, for example two jalv builds or a shared and a
+  per-plugin Carla.
+- **`display`** decides whether plugins on this host may open native
+  windows. It sits on the host because whether a screen exists is a
+  property of the machine and host, not of the rig: the same rig can run
+  with windows on a laptop and headless on a Pi.
+  - A plugin asks for its window with `ui: true`. `display` decides whether
+    that request is honoured.
+  - `auto` (default): open requested windows when a graphical session is
+    reachable (`$WAYLAND_DISPLAY` or `$DISPLAY`). Otherwise run those
+    plugins headless and log one `NoDisplay` event for the host.
+  - `always`: requested windows are required. With no graphical session,
+    the plugins still run headless, but the host reports a `NoDisplay`
+    problem, so the rig shows `Degraded`.
+  - `never`: always headless, and `ui: true` is ignored without a warning.
+    Use it on a headless box that shares rigs with a desktop.
+  - It's a common field, not part of a driver block, so every driver with
+    native UIs reads it the same way. Setting `always` on a host whose
+    driver has no UIs (jalv, mod-host) is a validation error. `auto` and
+    `never` are always accepted.
+  - Changing `display` restarts that host's plugins that have `ui: true`.
+- **Built-in default.** r7sd always has an implicit `PluginHost/jalv`
+  (driver `jalv`, default settings), so a simple rig needs no PluginHost at
+  all. Applying a PluginHost named `jalv` replaces the built-in one.
+- **Which host a plugin uses**, first match wins:
+  1. `host:` on the plugin
+  2. `host:` on the Rig
+  3. `defaultHost` in Config
+  4. `jalv`
+- **Leave `host:` out of rigs unless the rig needs it.** A rig without one
+  follows the machine (`defaultHost`), so the same rig runs in jalv on a
+  laptop and in mod-host on a Pi. Set it when the rig actually depends on a
+  host, such as a VST3 plugin that only Carla can load.
+- **Mixing hosts in one rig is normal.** Every host's plugins are JACK
+  clients, so connections, CC mapping and the web UI work the same across
+  hosts.
+
+**Drivers.** Capabilities live in the driver code, not in YAML. Validation
+checks each plugin against its host's driver.
+
+| Driver | Process model | Formats | Native UI | Presets | Status |
+|---|---|---|---|---|---|
+| `jalv` | one process per plugin | LV2 | no (see Execution modes) | yes | implemented |
+| `carla` | shared or per plugin (`process:`) | LV2, VST2, VST3, CLAP | yes | to be decided | planned |
+| `mod-host` | one shared process | LV2 | no | to be decided | planned |
+
+**Driver interface** (`r7s.backend`), the r7s equivalent of the CRI:
+
+- `start(spec, params) -> Instance`, plus `problems()` and `info()` for
+  status and `system-check`. An `Instance` can be its own process (jalv) or a
+  slot inside a shared process (mod-host, shared Carla). The reconciler
+  doesn't care which.
+- `set_param`, `stop`, `alive`, `exit_code` and `output_tail` per instance,
+  as today.
+- **Capabilities:** the formats it loads, and whether it supports native UIs
+  and presets.
+- **JACK naming:** the driver reports each instance's JACK client and port
+  names. jalv uses `r7s-<id>`. A driver that can't choose client names maps
+  its own names to plugin ids, so endpoints in YAML never change with the
+  host.
+
+**Runtime model.**
+
+- **One backend per PluginHost.** The reconciler keeps a map from host name
+  to backend. Changing one PluginHost's spec restarts only the plugins on that
+  host.
+- **The host is part of a plugin's identity.** Moving a plugin to another
+  host stops it on the old one and starts it on the new one. Other plugins
+  keep running.
+- **Shared-process crashes.** When a shared host process dies, all its
+  instances fail together. The reconciler logs one `HostCrashed` event for
+  the host (not one crash per plugin), relaunches the process with the
+  usual backoff, then starts every plugin on it again with current spec
+  values. Per-process hosts keep per-plugin backoff.
+- **Process safety.** Every host process r7sd spawns, shared or not, starts
+  under `setpriv --pdeathsig KILL` from the reconciler thread, as jalv does
+  now.
+
 ### Rig
 
 The primary resource: a plugin graph plus its connections.
@@ -166,6 +282,7 @@ kind: Rig
 metadata:
   name: guitar-rig
 spec:
+  # host: jalv                              # optional rig-wide PluginHost; usually left out
   plugins:
     - id: amp
       lv2: "http://guitarix.sourceforge.net/plugins/gx_amp#GUITARIX"
@@ -177,7 +294,10 @@ spec:
     - id: verb
       lv2: "urn:zamaudio:ZamVerb"
       bundle: ./plugins/ZamVerb.lv2         # optional, relative to this file
-      ui: false                             # reserved: native windows arrive with Carla (v2)
+      ui: false                             # native window; needs a host whose driver has UIs
+    - id: cab
+      vst3: "..."                           # placeholder ID
+      host: carla                           # per-plugin PluginHost override
   connections:
     audio:
       - from: scarlett:capture_l
@@ -192,8 +312,11 @@ spec:
 ```
 
 - **Plugin format is tagged.** Each plugin sets exactly one of `lv2:`,
-  `vst3:` or `clap:`. Only `lv2:` runs in v1. The others are reserved in the
-  schema and rejected by validation until a Carla backend exists.
+  `vst3:` or `clap:`. Whether a format runs depends on the plugin's host:
+  validation rejects a format its driver can't load. Only jalv exists in v1,
+  so in practice only `lv2:` runs until the Carla driver lands.
+- **`host:`** picks a PluginHost by name, on a plugin or for the whole rig.
+  See PluginHost for the full lookup order.
 - **Full IDs only.** No aliases or fuzzy names. `r7sctl plugins scaffold`
   generates the stanza for you.
 - **`bundle:`** adds one local LV2 bundle to discovery for this plugin, so a
@@ -252,13 +375,23 @@ Also a singleton. `metadata` is optional and defaults to `name: default`.
 apiVersion: r7s/v1
 kind: Config
 spec:
-  backend: auto          # auto | jalv | mod-host
-  display: auto          # auto | always | never
+  defaultHost: jalv      # PluginHost for plugins and rigs that don't set host:
   pluginPaths:
     - ~/.lv2
     - /usr/local/lib/lv2
     - /usr/lib/lv2
 ```
+
+- **`defaultHost`** names a PluginHost, the built-in `jalv` included. It's
+  the machine-level choice, so rigs can stay host-neutral.
+- **Removed: `backend`.** It never chose anything at runtime (r7sd always
+  ran jalv). Validation reports it as an error that points to `defaultHost`.
+- **Moved: `display`.** It's now `PluginHost.spec.display`. In Config it
+  only ever produced a warning. Validation reports it as an error that points
+  to the PluginHost field.
+- **Deprecated: `jalvPath`.** It still sets the path of the built-in `jalv`
+  host, with a validation warning. It's ignored, with a warning, once a
+  `PluginHost/jalv` is applied. Use `PluginHost.spec.jalv.path` instead.
 
 **Plugin path precedence:**
 
@@ -290,7 +423,8 @@ spec:
   - Unchanged plugins keep running without a gap.
   - Only changed jalv processes start or stop, and only changed connections
     are re-cabled.
-  - A changed URI or bundle restarts that one plugin.
+  - A changed URI, bundle or host restarts that one plugin.
+  - A changed PluginHost spec restarts only the plugins on that host.
   - Parameter changes are sent live.
 
 ### Drift policy
@@ -352,7 +486,7 @@ or browser is also using the audio stack.
 
   | Method and path | Purpose |
   |---|---|
-  | `GET /v1/status` | Daemon, JACK and backend health |
+  | `GET /v1/status` | Daemon, JACK and plugin host health |
   | `GET /v1/events` | Recent events |
   | `GET /v1/resources[?kind=]` | List stored resources |
   | `GET /v1/resources/{Kind}/{name}` | One resource, with status |
@@ -363,7 +497,8 @@ or browser is also using the audio stack.
 
   The client sends each document with its source file and a line map, so
   server-side diagnostics still point at `file:line`. File-relative
-  `bundle:`, `pluginPaths` and `jalvPath` are made absolute client-side.
+  `bundle:`, `pluginPaths`, `jalvPath` and PluginHost driver paths (such as
+  `spec.jalv.path`) are made absolute client-side.
 - **Admission:** tier 1 runs with strict references against the store merged
   with the incoming resources, and tier 2 runs on the incoming resources.
   Hardware problems are warnings, not errors: like a pending pod, the rig
@@ -377,8 +512,8 @@ or browser is also using the audio stack.
   - Rig phases: `Ready`, `Progressing`, `Degraded` (crash loop, unresolved
     edge, missing plugin), and `Inactive`.
   - Crashed plugins restart with exponential backoff (1s doubling to 30s).
-- **Process safety:** jalv children start under `setpriv --pdeathsig KILL`,
-  so they die with r7sd even on SIGKILL. The signal is tied to the spawning
+- **Process safety:** plugin host processes (jalv children today) start
+  under `setpriv --pdeathsig KILL`, so they die with r7sd even on SIGKILL. The signal is tied to the spawning
   *thread*, so only the reconciler thread spawns and stops plugins.
 
 ## Validation (admission)
@@ -387,7 +522,15 @@ or browser is also using the audio stack.
 
 - YAML syntax, envelope, and schema, including unknown fields (`extra:
   forbid`) and value ranges such as CC 0–127.
-- Exactly one plugin format per entry, and the format must be supported.
+- Exactly one plugin format per entry.
+- Each plugin's host resolves: `host:` on plugins and rigs, and
+  `defaultHost` in Config, name an applied PluginHost or the built-in
+  `jalv`. Deleting a PluginHost a rig still uses is refused.
+- The host's driver supports what the plugin asks for: its format, `ui:
+  true`, and `preset:`. An unsupported format is an error. `ui: true` on a
+  host without UIs is a warning (the plugin runs headless).
+- A PluginHost's driver block matches its `driver`, and `display: always`
+  is only set on a driver with native UIs.
 - Plugin ids are unique within a rig and don't collide with device aliases.
 - Endpoint syntax.
 - Device port names are canonical, used in the right direction (capture
@@ -408,6 +551,9 @@ or browser is also using the audio stack.
   - Parameters name control input ports, and values are in range (or a valid
     scale-point label).
   - CC maps target control inputs.
+- **Host checks:** each PluginHost a rig uses reports its driver's
+  `problems()` (binary missing, version too old) as warnings, the same ones
+  `system-check` shows.
 - **Hardware checks**, from PipeWire, sysfs and the ALSA sequencer. These are
   always warnings, never errors, because the rig waits for the hardware.
   They cover Devices in the input, plus stored Devices an incoming Rig uses,
@@ -456,12 +602,12 @@ r7sctl validate [--live] -f <file|dir|-> [-R]
 
 # Daemon operations (phase 2)
 r7sctl apply -f ... [--dry-run] [--wait]
-r7sctl get [rigs|devices|activerig|config|all] [NAME] [-o yaml|json]
-r7sctl describe rig NAME | device NAME      # live status + events
+r7sctl get [rigs|devices|hosts|activerig|config|all] [NAME] [-o yaml|json]
+r7sctl describe rig NAME | device NAME | host NAME   # live status + events
 r7sctl diff -f ...                          # exit 1 if apply would change things
 r7sctl delete KIND NAME | -f ...            # refused if it would dangle a reference
 r7sctl snapshot RIG                         # active rig with live parameter values
-r7sctl status                               # daemon, JACK, backend health
+r7sctl status                               # daemon, JACK, plugin host health
 
 # Hardware discovery (phases 2–3)
 r7sctl audio ports [-o yaml]                # yaml: ready-to-apply Devices
@@ -479,13 +625,14 @@ Every discovery and diagnostic command supports `-o json`.
 ## Execution modes
 
 - **v1 is headless-only:** one console jalv process per plugin, no plugin
-  windows. `ui: true` on a plugin and `display: always` in Config are
-  accepted but only produce a validation warning; r7s never asks jalv for a
-  UI. `ui` isn't part of an instance's identity, so toggling it never
-  restarts a plugin.
-- **Native windows come with the Carla backend (v2).** Carla hosts every UI
-  type and stays remotely controllable. mod-host, also v2, is the
-  single-process headless alternative.
+  windows. `ui: true` on a jalv-hosted plugin is accepted but only produces
+  a validation warning; r7s never asks jalv for a UI. On jalv, `ui` isn't
+  part of an instance's identity, so toggling it never restarts a plugin.
+- **Native windows come with the Carla driver (v2).** Carla hosts every UI
+  type and stays remotely controllable. A plugin gets a window by setting
+  `ui: true` and running on a Carla PluginHost whose `display` allows it.
+  mod-host, also v2, is the single-process headless alternative for small
+  devices.
 - **jalv spike result (2026-11-15).** r7sd drives the console `jalv` over
   stdin: `set SYMBOL VALUE` for live changes, `-c SYM=VAL` for launch values,
   and `quit` to stop. Findings, all verified by measuring the audio output
@@ -513,7 +660,7 @@ Every discovery and diagnostic command supports `-o json`.
     - **Can't close or stop it:** closing the window through the window
       manager didn't end the UI loop, and SIGTERM then segfaulted (rc -11).
     - **No GTK route:** the GTK frontend has no stdin commands even in 1.10.
-    - **Decision:** defer native windows to the Carla backend rather than
+    - **Decision:** defer native windows to the Carla driver rather than
       fork jalv's GTK frontend.
 
 ## Observability
@@ -522,8 +669,8 @@ Every discovery and diagnostic command supports `-o json`.
 
 Every event has a type, a CamelCase reason (like a Kubernetes event), an
 object (`plugin/amp`, `device/scarlett`, `connection/amp:out->verb:in`,
-`rig/NAME`, `r7sd`, `jack`), a message, a syslog priority, the rig active at
-the time, and optional fields.
+`rig/NAME`, `host/NAME`, `r7sd`, `jack`), a message, a syslog priority,
+the rig active at the time, and optional fields.
 
 | Type | Reasons |
 |---|---|
@@ -532,8 +679,9 @@ the time, and optional fields.
 | `connection` | `Connected`, `Restored`, `Disconnected`, `ConnectFailed`, `DisconnectFailed` |
 | `device` | `DeviceConnected`, `DeviceDisconnected` (Device presence, audio or MIDI), `SampleRateChanged` |
 | `midi` | `CcUnmapped` (a mapping can't be routed), `CcValue` (opt-in: `Config.spec.log.midiCC: true`, debug) |
+| `host` | `HostStarted`, `NoDisplay` (windows were requested but no graphical session is reachable), `HostCrashed` (a shared host process died, taking its plugins with it), `HostProblem` (a driver's `problems()`; replaces `system`/`BackendProblem`), `HostChanged` (spec changed; its plugins restart) |
 | `reconciler` | `Applied` (with generation and source file), `Deleted`, `ApplyRejected`, `Error` |
-| `system` | `Started`, `Stopping`, `Stopped`, `RigActivated`, `RigDeactivated`, `JackLost`, `JackConnected`, `BackendProblem`, `LogBackendChanged` |
+| `system` | `Started`, `Stopping`, `Stopped`, `RigActivated`, `RigDeactivated`, `JackLost`, `JackConnected`, `LogBackendChanged` |
 
 Priorities:
 
@@ -595,7 +743,7 @@ One line per check, ✓/!/✗/·, with a fix hint. Exit 1 on any failure.
 | pipewire-jack | `pw-jack` is installed |
 | pw-dump | the hardware inventory works |
 | JACK | a real client connects: sample rate, buffer and latency, DSP load |
-| jalv | found; ≥ 1.8.2 or the patched build (distro 1.8.0 fails) |
+| plugin hosts | each PluginHost's driver `problems()`; for jalv: found, ≥ 1.8.2 or the patched build (distro 1.8.0 fails) |
 | plugins | count and paths |
 | ALSA sequencer | reachable; ports on cards |
 | sound cards | listed from sysfs |
@@ -746,5 +894,19 @@ offline Pi at a gig.
 | Web UI exposure | `127.0.0.1:7377` by default; LAN only by explicit `ui.listen`; read-only either way |
 | Web UI assets | Vanilla JS + SVG, own layered layout, no CDN (works offline) |
 | Hotplug | Kernel uevents via netlink, plus re-reads at +0.5/2/5s |
-| Native plugin windows | Not in v1; jalv can't show one and stay controllable. Carla backend (v2) |
+| Native plugin windows | Not in v1; jalv can't show one and stay controllable. Carla driver (v2) |
 | Non-control plugin state | `preset:` per plugin (label or URI); file presets launched by path |
+
+## Decision log (2026-12-04)
+
+| Question | Decision |
+|---|---|
+| Choosing how plugins run | A `PluginHost` kind (like Kubernetes `RuntimeClass`) names a driver and its settings; rigs refer to it by name |
+| Where `host:` goes | On the plugin, with a rig-wide default; Config `defaultHost` below that; built-in `jalv` last |
+| Mixing hosts in one rig | Allowed; everything meets in JACK |
+| Driver capabilities | Declared in driver code (formats, UI, presets); validation checks plugins against them |
+| Config `backend` | Removed (it never chose anything); replaced by `defaultHost` |
+| Config `jalvPath` | Deprecated; becomes `PluginHost.spec.jalv.path` |
+| Config `display` | Moved to `PluginHost.spec.display` (common field, not per driver); a plugin's `ui: true` requests a window, the host's `display` decides |
+| Shared-process hosts | An instance may be a slot in a shared process; a host crash is one event and one restart |
+| Naming | `PluginHost` / `host:` / `driver:`, not "backend" (the audio term, and no clash with `log.backend`) |
