@@ -22,12 +22,13 @@ as a plugin:
   Windows `.dll` ones under Wine (64- and 32-bit). Use one with
   `vst2: NAME` (the file name without `.so`/`.dll`) on a `driver: carla`
   PluginHost. Prefer LV2, then VST3, then VST2 when the same plugin comes in
-  several formats; VST2s take no `preset:` yet.
+  several formats.
 
 If a plugin exists, write the rig with it, and tell the user you chose the
 plugin over the standalone program, and why. Write an App only when there's
 no plugin, or when the user asks for the standalone program explicitly.
 
 For the preset the user asked for, use the plugin's own presets
-(`r7sctl plugins inspect URI` lists LV2 presets; VST3 presets are
-`.vstpreset` files), not the App's MIDI preset mechanism.
+(`r7sctl plugins inspect URI` lists LV2 presets, VST3 `.vstpreset` files,
+and VST2 `.fxp`/`.fxb` files and built-in programs), not the App's MIDI
+preset mechanism.

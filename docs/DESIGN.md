@@ -1276,8 +1276,9 @@ VST2 `.dll` files, often 32-bit ones from the 2000s.
 
 - **In rigs:** a `vst2:` key on a `driver: carla` PluginHost, like `vst3:`:
   a plugin name or an absolute path. The name is the file's name without
-  `.so`/`.dll` (`vst2: Delay Lama`, `vst2: MVerb-vst`). No `preset:` yet
-  (VST2 presets are `.fxp`/`.fxb` banks; later).
+  `.so`/`.dll` (`vst2: Delay Lama`, `vst2: MVerb-vst`). `preset:` loads an
+  `.fxp`/`.fxb` file or one of the plugin's own programs; see "VST2
+  presets".
 - **Where r7s looks:** `$VST_PATH`, else `~/.vst`, `/usr/local/lib/vst`,
   `/usr/lib/vst`, then the Wine prefix's usual VST2 folders: `Common
   Files/VST2`, `VSTPlugins` and `Steinberg/VstPlugins` under both `Program
@@ -1288,9 +1289,11 @@ VST2 `.dll` files, often 32-bit ones from the 2000s.
   `.so` is refused), a `.dll`'s PE header says win64 or win32.
 - **Metadata:** the same Carla probe as VST3 (`--probe PATH PLATFORM
   FORMAT`, cache shared, `format: vst2` on the `Plugin`). Parameters get
-  symbols from their names and take 0..1, as VST3s do. Carla names a VST2's
-  MIDI ports `event-in`/`event-out` (VST3: `events-in`/`events-out`), so
-  the `Plugin`'s ports carry Carla's names for its format, and
+  symbols from their names and take 0..1, as VST3s do. Carla names a
+  bridged (Windows) plugin's MIDI ports `event-in`/`event-out`, and a
+  native one's `events-in`/`events-out` (first thought to depend on the
+  format; a native VST2 synth, Vital, showed otherwise), so the `Plugin`'s
+  ports carry Carla's names for its platform, and
   `jack_port_name` uses them for every non-LV2 Carla plugin. The code stays in `r7s.vst3`,
   with a `fmt` argument: lookup, probe and cache are the same for both.
 - **32-bit Windows plugins** need Carla's `carla-bridge-win32.exe` and
@@ -1329,6 +1332,83 @@ from Delay Lama and -24.1 to -17.8 dB after the reverb, whose tail was still
 -64 dB 4-5 s after the last note (Delay Lama's own: -130 dB); `r7sctl
 window open lama` showed its window. A Linux VST2 (`vst2: MVerb-vst`, from
 dpf-plugins) probed too.
+
+## VST2 presets (.fxp, .fxb)
+
+A rig's `preset:` on a VST2, and `r7sctl preset save` for one, like VST3s.
+
+- **The files** (Steinberg's fxprogram/fxbank, big-endian): `CcnK` | size |
+  kind | version | fxID (the plugin's 4-byte unique ID) | fxVersion, then
+  by kind: `FxCk` a program of parameter values (count, name[28],
+  floats); `FPCh` a program as an opaque chunk (count, name[28], size,
+  bytes); `FxBk` a bank of `FxCk` programs (count, 128 bytes, in version 2
+  starting with the current program); `FBCh` a bank chunk (count, 128
+  bytes, size, bytes). `.fxp` holds a program, `.fxb` a bank; r7s goes by
+  the kind inside, not the suffix. `r7s.fxp` reads and writes them
+  (standard library only: the Carla helper uses it).
+- **`preset:` names**, in order: a path (absolute or `~`, or ending in
+  `.fxp`/`.fxb`); a file in `~/.vst/presets/<Vendor>/<Plugin>/`
+  (then `/usr/local/share/vst/presets`, `/usr/share/vst/presets`), by name
+  without the suffix; one of the plugin's own programs, by name (Delay
+  Lama's `Dorje`), which the probe records. Validation checks the file
+  parses and its fxID is the plugin's.
+- **The unique ID.** Carla reports it for native plugins; through the
+  Wine bridge it reports 0, so the probe asks Carla's discovery tool
+  (`carla-discovery-win64.exe`/`-win32.exe` under the launcher, 0.3-0.5 s).
+- **Chunks need an option.** r7s added plugins with Carla options 0, which
+  turns `USE_CHUNKS` off: Carla then neither returns nor takes a VST2's
+  state. The helper turns it on for each VST2 that supports it. A bridged
+  plugin's state is empty until `prepare_for_save` asks the bridge for it.
+- **Loading** depends on where the plugin runs, as tested with Carla 2.5.10:
+  - Through the Wine bridge, Carla's chunk is a whole `.fxb` file (the
+    bridge hosts plugins through JUCE, which reads and writes fx files):
+    `FxBk` for a parameter plugin (Delay Lama, all its programs), `FBCh`
+    for a chunk plugin (Supermassive). It applies those two, but not
+    `FPCh` or `FxCk`, and only version 1 banks (JUCE refuses newer, with no
+    error). So banks go to Carla as version 1, an `FPCh` is rewritten as a
+    one-program `FBCh`, and an `FxCk`'s values are set one by one. The
+    bridge keeps the plugin's current program when it loads a bank, so the
+    helper then selects the bank's (version 2 files record it; r7s writes
+    version 2 only when it isn't the first program, for JUCE hosts' sake).
+  - Native, Carla's chunk is the plugin's own (Vital's starts with JSON),
+    so r7s unwraps `FPCh`/`FBCh` and hands Carla the chunk; `FxCk` values
+    are set one by one, and an `FxBk` loads its current program (version 2)
+    or its first.
+  - Then the rig's `parameters` win, and parameters the rig doesn't set are
+    left to the preset (as for VST3).
+- **Saving** (`r7sctl preset save ID NAME`): bridged, the file is Carla's
+  chunk as it is (`NAME.fxb`); native with chunks, the chunk wrapped as an
+  `FBCh` (`NAME.fxb`); native without, the current values as an `FxCk`
+  (`NAME.fxp`). It goes in `~/.vst/presets/<Vendor>/<Plugin>/`; Windows
+  plugins can be saved, unlike VST3s, as no class ID is needed.
+- **Program chunks into banks.** Carla only ever passes a bank chunk, and
+  some plugins keep bank and program chunks apart: TAL-U-No-62's bank is
+  its 120 programs' 1,232-byte chunks end to end, and a program's `FPCh`
+  passed as a bank left it silent. So for an `FPCh` the helper first gets
+  the plugin's bank; when it's exactly (programs x the preset's chunk size)
+  long, the preset is written into the current program's slot and the
+  whole bank is sent. Otherwise the program goes as a one-program bank,
+  which is right for plugins whose program and bank chunks are the same
+  (JUCE plugins: Supermassive). Passing the `.fxp` itself doesn't work.
+- **Not covered:** loading a whole `FxBk` bank into a native plugin's
+  programs (r7s loads one program), and program chunks for plugins that
+  keep bank and program chunks apart in some other layout.
+
+Verified on 2026-12-13 with Carla 2.5.10. The parser read all 258 `.fxp`/
+`.fxb` files from an old TAL-U-NO-62 preset folder (`FPCh` and `FBCh`) and
+rebuilt each identically; 12 zero-filled ones are reported as damaged. In a
+rig of Delay Lama (win32), MVerb (native, values) and Vital (native, chunk),
+`r7sctl preset save` wrote an `FxBk` .fxb, an `FxCk` .fxp and an `FBCh`
+.fxb. Loading them with no rig parameters: Delay Lama's saved `delay: 0`
+left silence after release where its default echo measured -32.4 dB, and
+MVerb's and Vital's state read back equal to what was saved. A TAL preset
+on Delay Lama fails validation (ID 23d5, not AnDl). This testing found two
+bugs, fixed: bridges refusing version 2 banks, and native VST2 MIDI ports
+(`events-in`, not `event-in`), which left a native VST2 synth Starting.
+Then the plugin those TAL presets came from, TAL-U-No-62 (2009, 32-bit),
+found in the same backup: `80sBrassSaw_-_01.fxp` left it silent until the
+program-into-bank splice; with it, a held C2 measured -22.4 dB with 463 zero
+crossings/s against its `Startup` program's -20.7 dB and 197/s.
 
 ## Decision log (2026-11-15)
 
@@ -1391,6 +1471,7 @@ dpf-plugins) probed too.
 | Standalone programs (emulators, synth apps) | An `App` kind (command, audio, MIDI), machine-specific like Device; rigs use `app: NAME` |
 | Windows plugins | Carla's own Wine bridge (`BINARY_WIN64`), not yabridge: it's in Ubuntu's Carla, needs only Wine, and its windows take input on Wine 10. Same `vst3:` key, detected from the PE header. Experimental |
 | VST2 | Same Carla probe and lookup as VST3 (`vst2:` key); 32-bit Windows plugins through Wine's classic 32-bit loader via a launcher the helper writes, since Ubuntu's WoW64 `wine` can't load Carla's 32-bit jackbridge |
+| VST2 presets | `.fxp`/`.fxb` loaded by kind, adapted to what Carla applies (bridge: banks only; native: raw chunks); saved from Carla's chunk, or values as `FxCk`. Unique IDs of bridged plugins from Carla's discovery tool |
 | App status | Experimental: every program met so far needed its own case. `validate` says so on each App; docs and CLAUDE.md steer to an LV2/VST3 plugin when the instrument has one |
 | App audio | ALSA programs get `PIPEWIRE_ALSA` with `node.name = r7s-<id>` and `node.autoconnect = false`, so r7s wires them like plugins |
 | App MIDI | r7sd makes a sequencer port the program subscribes to at startup (`{midi}`), then connects rig MIDI sources into the program's own port with third-party subscriptions |

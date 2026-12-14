@@ -215,8 +215,9 @@ class Api:
         return self.reconciler.request_window(plugin, body["open"], source)
 
     def save_preset(self, plugin: str, body: dict) -> tuple[int, dict]:
-        """Save a running VST3's state as a .vstpreset, by name in the
-        plugin's preset folder (or at an absolute `path`)."""
+        """Save a running VST3's state as a .vstpreset, or a VST2's as an
+        .fxp/.fxb, by name in the plugin's preset folder (or at an absolute
+        `path`)."""
         from . import vstpreset  # noqa: PLC0415
 
         name, path = body.get("name"), body.get("path")
@@ -225,6 +226,8 @@ class Api:
         code, st = self.reconciler.request_state(plugin)
         if code != 200:
             return code, st
+        if st.get("format") == "vst2":
+            return self._save_fx(plugin, name, path, body, st)
         if not st.get("classId"):
             if st.get("platform", "native") != "native":
                 return 409, {"error": f"{st['name']} is a Windows plugin: saving its presets isn't supported yet "
@@ -249,6 +252,36 @@ class Api:
         ref = name if not path else str(target)
         self.reconciler.event("plugin", "PresetSaved", f"plugin/{plugin}", f"state saved to {target}")
         return 200, {"plugin": plugin, "path": str(target), "preset": ref, "bytes": len(preset.component)}
+
+    def _save_fx(self, plugin: str, name: str, path: str | None, body: dict, st: dict) -> tuple[int, dict]:
+        """Save a running VST2's state as an .fxb (a chunk) or .fxp (values)."""
+        from . import fxp  # noqa: PLC0415
+
+        try:
+            data, suffix = fxp.from_carla(st, st.get("uniqueId"), st.get("platform") or "native")
+            if path:
+                target = Path(os.path.expanduser(path))
+                if not target.is_absolute():
+                    return 400, {"error": f"path {path!r} must be absolute"}
+                if target.suffix.lower() not in fxp.SUFFIXES:
+                    target = target.with_name(target.name + suffix)
+            else:
+                target = fxp.user_preset_path(st.get("maker"), st["name"], name, suffix)
+            others = [target.with_suffix(x) for x in fxp.SUFFIXES if x != target.suffix.lower()] if not path else []
+            clash = next((t for t in (target, *others) if t.exists()), None)
+            if clash is not None and not body.get("overwrite"):
+                return 409, {"error": f"{clash} already exists; overwrite it with --force", "path": str(clash)}
+            fxp.write_bytes(target, data)
+            for t in others:  # NAME.fxp replaced by NAME.fxb (or back): one preset per name
+                if t.exists():
+                    t.unlink()
+        except fxp.PresetError as e:
+            return 500, {"error": str(e)}
+        except OSError as e:
+            return 500, {"error": f"can't write {target}: {e.strerror or e}"}
+        ref = name if not path else str(target)
+        self.reconciler.event("plugin", "PresetSaved", f"plugin/{plugin}", f"state saved to {target}")
+        return 200, {"plugin": plugin, "path": str(target), "preset": ref, "bytes": len(data)}
 
     def events(self, since: float = 0.0) -> tuple[int, dict]:
         return 200, {"events": [e.to_dict() for e in self.reconciler.events if e.time > since],

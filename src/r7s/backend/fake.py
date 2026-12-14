@@ -57,13 +57,25 @@ class FakeInstance:
         self.params[symbol] = value
         self.sets.append((symbol, value))
 
-    def get_state(self) -> str:
-        """Carla's form of a VST3 state; the component is b"state of <id>"."""
+    def get_state(self) -> dict:
+        """What the Carla helper's getState gives. A VST3: Carla's form of a
+        state whose component is b"state of <id>". A VST2 through the Wine
+        bridge: a bank file of that chunk (fxID 'AnDl'); native: no chunk,
+        values [0.25, 0.75], program "Dorje"."""
+        import base64  # noqa: PLC0415
+
+        from .. import fxp  # noqa: PLC0415
         from ..vstpreset import VstPreset, to_carla  # noqa: PLC0415
 
         if not self.alive():
             raise BackendError(f"{self.spec.client} is not running")
-        return to_carla(VstPreset("0" * 32, f"state of {self.spec.id}".encode()))
+        state = f"state of {self.spec.id}".encode()
+        if self.spec.format == "vst2":
+            chunk = None
+            if self.spec.platform != "native":
+                chunk = base64.b64encode(fxp.build(fxp.FxPreset("FBCh", 0x416E446C, chunk=state))).decode()
+            return {"chunk": chunk, "params": [0.25, 0.75], "program": "Dorje", "programIndex": 1}
+        return {"chunk": to_carla(VstPreset("0" * 32, state)), "params": [], "program": None}
 
     def set_window(self, open_: bool) -> None:
         if not self.has_window:

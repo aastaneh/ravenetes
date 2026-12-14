@@ -140,5 +140,5 @@ def test_saving_a_preset_through_the_api(tmp_path, monkeypatch):
     assert save("verb", {"name": "big"})[0] == 409  # exists
     assert save("verb", {"name": "big", "overwrite": True})[0] == 200
     code, resp = save("amp", {"name": "x"})
-    assert code == 409 and "VST3 plugins on Carla hosts" in resp["error"]
+    assert code == 409 and "VST3 and VST2 plugins on Carla hosts" in resp["error"]
     assert any(e.reason == "PresetSaved" for e in h.r.events)

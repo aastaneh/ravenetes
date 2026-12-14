@@ -583,16 +583,17 @@ class Reconciler:
     def _state_request(self, want, m: Managed) -> tuple[int, dict]:
         plugin = want.plugin
         get_state = getattr(m.instance, "get_state", None)
-        if plugin is None or plugin.format != "vst3" or get_state is None:
+        if plugin is None or plugin.format not in ("vst3", "vst2") or get_state is None:
             what = plugin.format if plugin else "this"
-            return 409, {"error": f"{m.spec.id}: saving presets works for VST3 plugins on Carla hosts, "
+            return 409, {"error": f"{m.spec.id}: saving presets works for VST3 and VST2 plugins on Carla hosts, "
                          f"not {what} plugins on host {m.spec.host}"}
         try:
-            chunk = get_state()
+            state = get_state()
         except (BackendError, KeyError) as e:
             return 500, {"error": f"{m.spec.id}: can't get its state: {e}"}
-        return 200, {"plugin": m.spec.id, "chunk": chunk, "name": plugin.name, "maker": plugin.maker,
-                     "classId": plugin.class_id, "platform": plugin.platform}
+        return 200, {"plugin": m.spec.id, **state, "name": plugin.name, "maker": plugin.maker,
+                     "format": plugin.format, "classId": plugin.class_id, "uniqueId": plugin.unique_id,
+                     "platform": plugin.platform}
 
     def _window_request(self, req: WindowRequest, desired: Desired | None) -> tuple[int, dict]:
         if desired is None:

@@ -218,13 +218,18 @@ def plugins_inspect(uri, output, plugin_paths, no_cache) -> None:
     world = _world(plugin_paths, no_cache)
     plugin = _lookup(world, uri)
     presets = world.presets_for(plugin.uri)
-    vst3_presets = {}
+    vst3_presets = {}  # preset files: .vstpreset (VST3), .fxp/.fxb (VST2)
     if plugin.format == "vst3":
         from . import vstpreset  # noqa: PLC0415
 
         vst3_presets = vstpreset.available(plugin.maker, plugin.name)
+    elif plugin.format == "vst2":
+        from . import fxp  # noqa: PLC0415
+
+        vst3_presets = fxp.available(plugin.maker, plugin.name)
     if output == "json":
         extra = [{"label": k, "path": str(v)} for k, v in vst3_presets.items()]
+        extra += [{"label": q, "program": True} for q in plugin.programs if q not in vst3_presets]
         click.echo(json.dumps({**plugin.to_dict(), "presets": [p.to_dict() for p in presets] + extra}, indent=2))
         return
     if output == "yaml":
@@ -248,10 +253,13 @@ def plugins_inspect(uri, output, plugin_paths, no_cache) -> None:
             click.echo(f"  {k}  {v}")
     elif plugin.format == "vst3" and plugin.platform != "native":
         click.echo("\nPresets:   none (saving presets of Windows plugins isn't supported yet; .vstpreset files load)")
-    elif plugin.format == "vst3":
+    elif plugin.format == "vst3" or (plugin.format == "vst2" and not plugin.programs):
         click.echo("\nPresets:   none yet (save one with `r7sctl preset save <plugin-id> <name>`)")
-    elif plugin.format == "vst2":
-        click.echo("\nPresets:   not supported for VST2 yet")
+    if plugin.programs:
+        names = list(dict.fromkeys(plugin.programs))  # plugins pad their banks: 100 x "default"
+        dupes = len(plugin.programs) - len(names)
+        click.echo(f"\nPrograms (built in; use as  preset: <name>){f'; {dupes} repeated names not shown' if dupes else ''}:")
+        click.echo("  " + ", ".join(names))
     if presets:
         click.echo("\nPresets (use as  preset: <label or URI>):")
         for p in presets:

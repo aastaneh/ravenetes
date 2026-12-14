@@ -192,8 +192,8 @@ class PluginSpec(Model):
                 raise ValueError("apps have no 'parameters'; they're controlled over MIDI (a preset can set their sound)")
         if self.bundle is not None and self.lv2 is None:
             raise ValueError("'bundle' only applies to lv2 plugins")
-        if self.preset is not None and self.lv2 is None and self.vst3 is None and self.app is None:
-            raise ValueError("'preset' only applies to lv2 and vst3 plugins, and apps")
+        if self.preset is not None and self.clap is not None:
+            raise ValueError("'preset' only applies to lv2, vst3 and vst2 plugins, and apps")
         return self
 
     @property

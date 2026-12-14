@@ -424,7 +424,9 @@ def _check_rig_env(r: Loaded, world: PluginWorld, driver_of=lambda p: None, apps
                 out.append(_d(r, "error", why, (*path, p.format)))
                 continue
             resolved[p.id] = plugin
-            if p.preset:
+            if p.preset and p.format == "vst2":
+                out.extend(_check_vst2_preset(r, plugin, p.preset, (*path, "preset")))
+            elif p.preset:
                 out.extend(_check_vst3_preset(r, plugin, p.preset, (*path, "preset")))
             if p.ui and not plugin.has_ui:
                 out.append(_d(r, "warning", f"{plugin.name} has no native window; ui: true does nothing",
@@ -512,6 +514,25 @@ def _check_rig_env(r: Loaded, world: PluginWorld, driver_of=lambda p: None, apps
                            f"'{field}' needs an {direction}; {ep.node}:{port.symbol} is an {port.direction}", fpath)
                     )
     return out
+
+
+def _check_vst2_preset(r: Loaded, plugin: Plugin, ref: str, path) -> list[Diagnostic]:
+    """A file that parses and is this plugin's, or one of its programs."""
+    from . import fxp  # noqa: PLC0415
+
+    found, _program, why = fxp.find(ref, plugin.maker, plugin.name, plugin.programs)
+    if why is not None:
+        return [_d(r, "error", why, path)]
+    if found is None:
+        return []  # a program: the plugin has it
+    try:
+        preset = fxp.read(found)
+    except fxp.PresetError as e:
+        return [_d(r, "error", f"preset {ref!r} ({found}): {e}", path)]
+    if plugin.unique_id and preset.fx_id != plugin.unique_id:
+        return [_d(r, "error", f"preset {ref!r} ({found}) is for another plugin (ID {fxp.id_text(preset.fx_id)}, "
+                   f"{plugin.name} is {fxp.id_text(plugin.unique_id)})", path)]
+    return []
 
 
 def _check_vst3_preset(r: Loaded, plugin: Plugin, ref: str, path) -> list[Diagnostic]:

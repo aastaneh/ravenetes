@@ -79,6 +79,8 @@ class Plugin:
     maker: str | None = None  # VST3: the vendor, which names its preset folder
     class_id: str | None = None  # VST3: the processor's class ID, which .vstpreset files carry
     platform: str = "native"  # VST3: "native", or "win64"/"win32" (run through Carla's Wine bridge)
+    unique_id: int | None = None  # VST2: the 4-byte ID .fxp/.fxb files carry
+    programs: list[str] = field(default_factory=list)  # VST2: its own programs, which `preset:` can name
     classes: list[str] = field(default_factory=list)
     ui_types: list[str] = field(default_factory=list)
     ports: list[Port] = field(default_factory=list)
@@ -126,6 +128,8 @@ class Plugin:
             maker=d.get("maker"),
             class_id=d.get("class_id"),
             platform=d.get("platform", "native"),
+            unique_id=d.get("unique_id"),
+            programs=list(d.get("programs", [])),
             classes=list(d.get("classes", [])),
             ui_types=list(d.get("ui_types", [])),
             ports=ports,

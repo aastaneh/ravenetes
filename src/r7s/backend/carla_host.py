@@ -11,9 +11,11 @@ r7sd -> helper:
     {"op": "add", "id", "client", "uri", "format": "lv2" | "vst3" | "vst2",
      "platform": "native" | "win64" | "win32",
      "params": {symbol: value}, "program": label | null, "window": bool}  -> reply
-    (for vst3/vst2, "uri" is the plugin's path; for vst3, "state" may name a .vstpreset
-     whose state is loaded before "params" are set)
-    {"op": "getState", "id"}                                   -> reply {"chunk"}: Carla's state, base64
+    (for vst3/vst2, "uri" is the plugin's path; "state" may name a .vstpreset
+     (vst3) or .fxp/.fxb (vst2) whose state is loaded before "params" are set)
+    {"op": "getState", "id"}                -> reply {"chunk", "params", "program", "programIndex"}:
+        Carla's state, base64 (None for a VST2 without chunks), every
+        parameter's value by index, and the current program (name, index)
     {"op": "set", "id", "symbol", "value"}                     (no reply)
     {"op": "window", "id", "open": bool}                       -> reply
     {"op": "remove", "id"}                                     -> reply
@@ -250,6 +252,26 @@ def vst3_class_id(bundle: str) -> str | None:
     return found
 
 
+def discovery_unique_id(path: str, platform: str) -> int | None:
+    """A bridged VST2's unique ID, from Carla's discovery tool (the bridge
+    reports 0). None if the tool isn't there or doesn't say."""
+    tool = os.path.join(LIB_DIR, f"carla-discovery-{platform}.exe")
+    if platform not in BRIDGES or not os.path.exists(tool):
+        return None
+    wine = wine_launcher()
+    if platform == "win64" and os.path.exists(wine + "64"):
+        wine += "64"
+    import subprocess  # noqa: PLC0415
+
+    try:
+        out = subprocess.run([wine, tool, "vst2", path], capture_output=True, text=True, timeout=60,
+                             check=False).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = re.search(r"carla-discovery::uniqueId::(-?\d+)", out)
+    return int(m.group(1)) & 0xFFFFFFFF if m else None
+
+
 def probe(path: str, platform: str = "native", fmt: str = "vst3") -> int:
     # The class ID is only a VST3's, and a Windows DLL can't be loaded here.
     class_id = vst3_class_id(path) if platform == "native" and fmt == "vst3" else None
@@ -282,7 +304,12 @@ def probe(path: str, platform: str = "native", fmt: str = "vst3") -> int:
                 "logarithmic": bool(pd["hints"] & cb.PARAMETER_IS_LOGARITHMIC),
             })
         audio, midi = host.get_audio_port_count_info(0), host.get_midi_port_count_info(0)
-        send({
+        vst2 = {}
+        if fmt == "vst2":
+            uid = info["uniqueId"] or (discovery_unique_id(path, platform) if platform != "native" else None)
+            vst2 = {"uniqueId": uid or None,
+                    "programs": [n for i in range(host.get_program_count(0)) if (n := host.get_program_name(0, i))]}
+        send({**vst2,
             "name": info["label"] or info["name"], "maker": info["maker"], "category": info["category"],
             "classId": class_id, "platform": platform,
             "hasWindow": bool(info["hints"] & cb.PLUGIN_HAS_CUSTOM_UI),
@@ -302,6 +329,7 @@ def main() -> int:
         return 1
 
     order: list[str] = []  # r7s ids in Carla plugin-index order
+    formats: dict[str, str] = {}  # id -> "lv2" | "vst3" | "vst2"
     params: dict[str, dict[str, int]] = {}  # id -> symbol -> Carla parameter index
     requested: dict[str, bool] = {}  # id -> window state r7sd last asked for
 
@@ -366,6 +394,9 @@ def main() -> int:
             order.pop()
             return {"reply": "error", "message": f"JACK client {client!r} already exists (Carla named it {name!r})"}
         params[rid] = {}
+        formats[rid] = c.get("format") or "lv2"
+        if formats[rid] == "vst2" and host.get_plugin_info(pid)["optionsAvailable"] & cb.PLUGIN_OPTION_USE_CHUNKS:
+            host.set_option(pid, cb.PLUGIN_OPTION_USE_CHUNKS, True)  # off with options 0: no state in or out
         if vst3:
             params[rid] = _vst3_symbols(host, cb, pid)
         else:
@@ -381,6 +412,10 @@ def main() -> int:
             except PresetError as e:
                 remove(rid)
                 return {"reply": "error", "message": f"preset {c['state']}: {e}"}
+        if (c.get("format") == "vst2" and c.get("state")
+                and (err := load_fx(pid, c["state"], c.get("platform") or "native")) is not None):
+            remove(rid)
+            return {"reply": "error", "message": f"preset {c['state']}: {err}"}
         if c.get("program"):
             names = [host.get_program_name(pid, i) for i in range(host.get_program_count(pid))]
             if c["program"] not in names:
@@ -397,6 +432,47 @@ def main() -> int:
             host.show_custom_ui(pid, True)
         return reply
 
+    def load_fx(pid: int, path: str, platform: str) -> str | None:
+        """Load a .fxp/.fxb into a VST2: a chunk Carla applies, or values
+        set one by one (r7s.fxp.to_carla says which)."""
+        import base64  # noqa: PLC0415
+
+        from ..fxp import PresetError, read, splice_program, to_carla  # noqa: PLC0415
+
+        try:
+            preset = read(path)
+            how = to_carla(preset, platform)
+        except PresetError as e:
+            return str(e)
+        if "chunk" in how:
+            if not host.get_plugin_info(pid)["optionsEnabled"] & cb.PLUGIN_OPTION_USE_CHUNKS:
+                return "it holds a chunk of plugin state, and this plugin only takes parameter values"
+            if preset.kind == "FPCh":  # a program chunk: into the plugin's own bank, if its layout allows
+                host.prepare_for_save(pid)
+                if (state := host.get_chunk_data(pid)):
+                    how = splice_program(preset, base64.b64decode(state), platform, host.get_program_count(pid),
+                                         max(host.get_current_program_index(pid), 0)) or how
+            host.set_chunk_data(pid, how["chunk"])
+            if how.get("program") is not None and 0 <= how["program"] < host.get_program_count(pid):
+                host.set_program(pid, how["program"])
+            return None
+        for i, v in enumerate(how["params"][: host.get_parameter_count(pid)]):
+            host.set_parameter_value(pid, i, float(v))
+        return None
+
+    def get_state(rid: str) -> dict:
+        pid = index(rid)
+        host.prepare_for_save(pid)  # a bridged plugin's state is empty until the bridge saves it
+        chunk = None
+        if formats.get(rid) != "vst2" or host.get_plugin_info(pid)["optionsEnabled"] & cb.PLUGIN_OPTION_USE_CHUNKS:
+            chunk = host.get_chunk_data(pid) or None
+        if chunk is None and formats.get(rid) != "vst2":
+            return {"reply": "error", "message": f"Carla returned no state for {rid}"}
+        prog = host.get_current_program_index(pid)
+        return {"reply": "ok", "chunk": chunk,
+                "params": [host.get_current_parameter_value(pid, i) for i in range(host.get_parameter_count(pid))],
+                "program": host.get_program_name(pid, prog) if prog >= 0 else None, "programIndex": prog}
+
     def remove(rid: str) -> None:
         pid = index(rid)
         if requested.pop(rid, False):
@@ -404,6 +480,7 @@ def main() -> int:
         host.remove_plugin(pid)  # later plugins move down one index
         order.pop(pid)
         params.pop(rid, None)
+        formats.pop(rid, None)
 
     def handle(c: dict) -> bool:
         op = c.get("op")
@@ -428,9 +505,7 @@ def main() -> int:
                 if rid not in order:
                     send({"reply": "error", "message": f"{rid} is not loaded"})
                 else:
-                    chunk = host.get_chunk_data(index(rid))
-                    send({"reply": "ok", "chunk": chunk} if chunk else
-                         {"reply": "error", "message": f"Carla returned no state for {rid}"})
+                    send(get_state(rid))
             elif op == "remove":
                 if c["id"] in order:
                     remove(c["id"])

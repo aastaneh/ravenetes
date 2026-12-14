@@ -10,7 +10,7 @@ from __future__ import annotations
 from collections.abc import Collection
 from dataclasses import dataclass, field
 
-from . import vstpreset
+from . import fxp, vstpreset
 from .backend.base import InstanceSpec
 from .endpoints import EndpointError, parse_device_port, parse_endpoint
 from .hosts import DRIVERS, default_host, host_for, host_specs, jack_port_name
@@ -171,13 +171,19 @@ def compute_desired(
         if p.format not in caps.formats:
             desired.errors.append(f"{p.id}: host {host} ({hspec.driver}) can't load {p.format} plugins")
             continue
-        vst3_preset = None
+        vst3_preset = None  # a .vstpreset or .fxp/.fxb file
+        program = None  # a VST2's own program, by name
         if p.format in ("vst3", "vst2"):
             plugin, why = world.find_vst(getattr(p, p.format), p.format)
             if plugin is None:
                 desired.errors.append(f"{p.id}: {why}")
                 continue
-            if p.preset:
+            if p.preset and p.format == "vst2":
+                vst3_preset, program, why = fxp.find(p.preset, plugin.maker, plugin.name, plugin.programs)
+                if why is not None:
+                    desired.errors.append(f"{p.id}: {why}")
+                    continue
+            elif p.preset:
                 vst3_preset, why = vstpreset.find(p.preset, plugin.maker, plugin.name)
                 if vst3_preset is None:
                     desired.errors.append(f"{p.id}: {why}")
@@ -189,7 +195,7 @@ def compute_desired(
                 continue
         # A VST3 preset's values are inside its state, unknown to r7s: leave
         # every parameter the rig doesn't set to the preset.
-        params: dict[str, float] = {} if vst3_preset else {
+        params: dict[str, float] = {} if (vst3_preset or program) else {
             q.symbol: q.default for q in plugin.ports if q.is_control_input and q.default is not None
         }
         preset = None
@@ -219,7 +225,7 @@ def compute_desired(
         # `ui` isn't part of the instance: windows open and close live.
         if hspec.driver == "carla":
             spec = InstanceSpec(id=p.id, uri=plugin.uri, host=host, bundle=p.bundle,
-                                preset_label=preset.label if preset else None, format=plugin.format,
+                                preset_label=preset.label if preset else program, format=plugin.format,
                                 preset_path=str(vst3_preset) if vst3_preset else None,
                                 platform=plugin.platform)
         else:
@@ -231,7 +237,7 @@ def compute_desired(
         possible = caps.ui and hspec.display != Display.never and plugin.has_ui
         desired.plugins[p.id] = DesiredPlugin(
             spec=spec, params=params, explicit=explicit, plugin=plugin, cc=cc, baseline=baseline,
-            preset_label=(preset.label or preset.uri) if preset else (p.preset if vst3_preset else None),
+            preset_label=(preset.label or preset.uri) if preset else (p.preset if (vst3_preset or program) else None),
             driver=hspec.driver, window=bool(p.ui) and possible, windows_possible=possible,
         )
 

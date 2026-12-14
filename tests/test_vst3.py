@@ -165,6 +165,7 @@ def _elf(path, bits=64):
 
 
 LAMA = {"name": "Delay Lama", "maker": "AudioNerdz", "category": 1, "hasWindow": True, "platform": "win32",
+        "uniqueId": 0x416E446C, "programs": ["Rabten", "Dorje"],
         "audioIns": 0, "audioOuts": 2, "midiIns": 1, "midiOuts": 1,
         "params": [{"index": 1, "symbol": "vowel", "name": "Vowel", "unit": "Vowel",
                     "min": 0.0, "max": 1.0, "default": 0.5}]}
@@ -209,9 +210,10 @@ def test_a_vst2_keeps_carlas_midi_port_names(vst2_prefix):
     plugin = vst3.load(lama, vst2_prefix / "cache", probe=lambda b: LAMA, fmt="vst2")
     assert plugin.format == "vst2" and plugin.platform == "win32" and plugin.ui_types == ["vst2"]
     midi = {p.symbol: jack_port_name("carla", plugin, p) for p in plugin.ports if p.type == "midi"}
-    assert midi == {"midi_in": "event-in", "midi_out": "event-out"}  # Carla's VST2 names
-    synth = vst3.to_plugin(lama, SYNTH)
-    assert [jack_port_name("carla", synth, p) for p in synth.ports if p.type == "midi"] == ["events-in"]
+    assert midi == {"midi_in": "event-in", "midi_out": "event-out"}  # through Carla's Wine bridge
+    for fmt in ("vst2", "vst3"):  # native plugins: Carla's usual names
+        synth = vst3.to_plugin(lama, SYNTH, fmt)
+        assert [jack_port_name("carla", synth, p) for p in synth.ports if p.type == "midi"] == ["events-in"]
 
 
 def test_a_vst2_in_a_rig(vst2_prefix):
@@ -224,8 +226,8 @@ def test_a_vst2_in_a_rig(vst2_prefix):
     assert [d.message for d in validate_environment(r, w) if d.severity == "error"] == []
     d = compute_desired(r, w, None).plugins["lama"]
     assert (d.spec.format, d.spec.platform, d.params["vowel"]) == ("vst2", "win32", 0.2)
-    bad = parse(CARLA + rig(plugins="- {id: lama, vst2: Delay Lama, host: carla, preset: Monk}"))
-    assert any("'preset' only applies to lv2 and vst3" in d.message for d in bad.report.diagnostics)
+    bad = parse(CARLA + rig(plugins="- {id: x, clap: y, preset: Monk}"))
+    assert any("'preset' only applies to lv2, vst3 and vst2" in d.message for d in bad.report.diagnostics)
 
 
 def test_the_32_bit_wine_launcher(tmp_path, monkeypatch):

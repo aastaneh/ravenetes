@@ -53,7 +53,7 @@ def test_validation(world):
     broken = msgs(t2(rig(plugins=f"- {{id: amp, lv2: {AMP}, preset: 'urn:r7s:test:amp#preset1'}}"), world))
     assert len(broken) == 1 and "can't be read" in broken[0]
     r = parse(rig(plugins="- {id: v, clap: /x.clap, preset: x}"))
-    assert "'preset' only applies to lv2 and vst3 plugins" in r.report.diagnostics[0].message
+    assert "'preset' only applies to lv2, vst3 and vst2 plugins" in r.report.diagnostics[0].message
 
 
 def test_desired_baseline_and_launch(world):

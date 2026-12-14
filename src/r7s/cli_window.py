@@ -86,7 +86,7 @@ def register(main: click.Group) -> None:
 
     @main.group()
     def preset():
-        """Save plugin state as presets (VST3 on Carla hosts)."""
+        """Save plugin state as presets (VST3 and VST2 on Carla hosts)."""
 
     @preset.command("save")
     @click.argument("plugin")
@@ -97,8 +97,10 @@ def register(main: click.Group) -> None:
     def preset_save(plugin, name, force, path, socket):
         """Save PLUGIN's current state (everything set in its window) as preset NAME.
 
-        It goes in ~/.vst3/presets/<Vendor>/<Plugin>/NAME.vstpreset, where other
-        VST3 hosts find it too. Then use it in the rig: preset: NAME
+        A VST3's goes in ~/.vst3/presets/<Vendor>/<Plugin>/NAME.vstpreset, where
+        other VST3 hosts find it too; a VST2's in ~/.vst/presets/<Vendor>/<Plugin>/,
+        as NAME.fxb (the plugin's state) or NAME.fxp (its parameter values).
+        Then use it in the rig: preset: NAME
         """
         body = {"name": name, "overwrite": force}
         if path:

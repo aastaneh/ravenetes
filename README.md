@@ -475,8 +475,28 @@ sudo apt install carla-bridge-win32 carla-bridge-wine32
 
 r7s runs them with Wine's 32-bit loader, through a small launcher it writes
 in `$XDG_RUNTIME_DIR/r7s-wine` (Ubuntu's `wine` runs 32-bit programs in a way
-Carla's bridge can't use). VST2 presets (`.fxp`/`.fxb`) aren't supported
-yet; the plugin's own window can still load and change them.
+Carla's bridge can't use).
+
+#### VST2 presets (.fxp, .fxb)
+
+`preset:` on a VST2 takes an `.fxp`/`.fxb` file, or one of the plugin's own
+programs by name (`plugins inspect` lists both):
+
+```yaml
+- {id: lama, vst2: Delay Lama, preset: Dorje}            # a built-in program
+- {id: lama, vst2: Delay Lama, preset: Chant}            # ~/.vst/presets/AudioNerdz/Delay Lama/Chant.fxb
+- {id: uno, vst2: TAL-U-No-62, preset: ~/presets/TAL-U-NO-62/80sBrassSaw_-_01.fxp}
+```
+
+A name is looked up in `~/.vst/presets/<Vendor>/<Plugin>/` (then
+`/usr/local/share/vst/presets` and `/usr/share/vst/presets`); a path can be
+anywhere. `r7sctl validate --live` checks that the file belongs to the
+plugin. As with VST3s, the rig's `parameters` apply on top of the preset.
+
+Save a running VST2's sound (everything set in its window) with
+`r7sctl preset save lama Chant`: it goes in that folder as `Chant.fxb` (the
+plugin's state) or `Chant.fxp` (its parameter values), whichever the plugin
+supports. This works for Windows plugins too.
 
 ---
 
@@ -888,7 +908,8 @@ r7s is architecture-independent (Python, plus a jalv you build on the Pi).
   program that only saves on window close won't save.
 - **LV2, plus VST3 on Carla hosts.** VST3s take 0–1 parameter values;
   Windows plugins (VST3 and VST2, 64- and 32-bit) run through Wine
-  (experimental). VST2s take no `preset:` yet. CLAP is reserved in the
+  (experimental). A VST2 bank (`.fxb`) loads one program into a Linux
+  plugin. CLAP is reserved in the
   schema; see the roadmap.
 - **PipeWire for hardware.** Under plain jackd, plugins and plugin-to-plugin
   cables work, but hardware connections can't be resolved.

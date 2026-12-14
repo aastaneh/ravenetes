@@ -11,7 +11,7 @@ parameters and port names work the same way:
 - uri: the bundle's (or VST2 file's) real path; format: "vst3" or "vst2"
 - audio ports `input_N`/`output_N` (Carla's JACK names), MIDI `midi_in`/
   `midi_out` (Carla's `events-in`/`events-out`; `event-in`/`event-out`
-  for a VST2)
+  for a Windows plugin, through the bridge)
 - parameters: symbols made from their names ("Wet / Dry" -> wet_dry),
   values normalized to 0..1, as Carla exposes VST3 parameters
 
@@ -36,7 +36,7 @@ from .lv2.model import Plugin, Port
 
 log = logging.getLogger(__name__)
 
-PROBE_VERSION = 4  # 4: VST2; 3: platform (Windows plugins); bump when the probe's output or the conversion changes
+PROBE_VERSION = 5  # 5: VST2 unique IDs and programs; 4: VST2; 3: platform (Windows plugins); bump when the probe's output or the conversion changes
 PROBE_TIMEOUT = 60.0
 # Carla's PluginCategory values (carla_backend.py), for `plugins inspect`.
 CATEGORIES = {1: "Synth", 2: "Delay", 3: "EQ", 4: "Filter", 5: "Distortion", 6: "Dynamics",
@@ -238,9 +238,9 @@ def to_plugin(bundle: Path, d: dict, fmt: str = "vst3") -> Plugin:
         add(symbol=f"input_{n}", name=f"input_{n}", direction="input", type="audio")
     for n in range(1, d["audioOuts"] + 1):
         add(symbol=f"output_{n}", name=f"output_{n}", direction="output", type="audio")
-    # Carla gives a VST3 or VST2 one JACK MIDI port per direction, whatever
-    # its buses, named differently for each format.
-    events = "event" if fmt == "vst2" else "events"
+    # Carla gives a plugin one JACK MIDI port per direction, whatever its
+    # buses: `events-in`, but `event-in` through the Wine bridge.
+    events = "events" if d.get("platform", "native") == "native" else "event"
     if d["midiIns"]:
         add(symbol="midi_in", name=f"{events}-in", direction="input", type="midi")
     if d["midiOuts"]:
@@ -256,6 +256,8 @@ def to_plugin(bundle: Path, d: dict, fmt: str = "vst3") -> Plugin:
     return Plugin(uri=str(bundle), name=d["name"], bundle=str(bundle), format=fmt,
                   maker=d.get("maker") or None, class_id=d.get("classId"),
                   platform=d.get("platform", "native"),
+                  unique_id=d.get("uniqueId") if fmt == "vst2" else None,
+                  programs=list(d.get("programs") or []) if fmt == "vst2" else [],
                   classes=[category] if category else [], ui_types=[fmt] if d.get("hasWindow") else [],
                   ports=ports)
 
