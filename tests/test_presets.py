@@ -118,3 +118,26 @@ def test_jalv_applies_fragment_presets_over_stdin_then_our_values(tmp_path):
     lines = _lines(log, 3)
     inst.stop(timeout=1)
     assert lines[:3] == ["ARGS -n r7s-a -x -c gain=3 urn:x", "IN preset urn:x#clean", "IN set gain 3"]
+
+
+def test_a_preset_file_shared_by_many_presets_is_parsed_once(tmp_path, monkeypatch):
+    """Helm keeps 274 presets in one presets.ttl: parsing it per preset took
+    minutes and stalled apply."""
+    import rdflib  # noqa: PLC0415
+
+    b = tmp_path / "many.lv2"
+    b.mkdir()
+    head = ("@prefix lv2: <http://lv2plug.in/ns/lv2core#> .\n@prefix pset: <http://lv2plug.in/ns/ext/presets#> .\n"
+            "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n")
+    (b / "manifest.ttl").write_text(head + "".join(
+        f"<urn:p#{i}> a pset:Preset ; lv2:appliesTo <urn:plug> ; rdfs:label \"P{i}\" ; rdfs:seeAlso <presets.ttl> .\n"
+        for i in range(20)))
+    (b / "presets.ttl").write_text(head + "".join(
+        f"<urn:p#{i}> lv2:port [ lv2:symbol \"gain\" ; pset:value {i}.0 ] .\n" for i in range(20)))
+    parses = []
+    real = rdflib.Graph.parse
+    monkeypatch.setattr(rdflib.Graph, "parse", lambda self, src=None, **kw: (parses.append(str(src)),
+                                                                             real(self, src, **kw))[1])
+    scan = scan_bundle(b)
+    assert sum(p.endswith("presets.ttl") for p in parses) == 1
+    assert [(p.label, p.port_values) for p in scan.presets[:2]] == [("P0", {"gain": 0.0}), ("P1", {"gain": 1.0})]

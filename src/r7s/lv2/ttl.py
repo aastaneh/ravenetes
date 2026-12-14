@@ -191,27 +191,40 @@ class BundleScan:
 
 
 def _presets(bundle: Path, manifest_graph: Graph) -> list[Preset]:
-    """Presets declared in a manifest. Each preset's data file is parsed on
-    its own, so one broken preset file can't break the bundle."""
+    """Presets declared in a manifest. Each preset data file is parsed on
+    its own, so one broken preset file can't break the bundle, and once:
+    bundles often keep every preset in one file (Helm: 600+ presets in one
+    4.8 MB presets.ttl), and parsing it per preset took many minutes."""
     out = []
-    for uri in sorted({s for s in manifest_graph.subjects(RDF.type, PSET.Preset) if isinstance(s, URIRef)}):
-        applies = manifest_graph.value(uri, LV2.appliesTo)
-        if applies is None:
-            continue
-        g = Graph()
-        error = None
-        for see in manifest_graph.objects(uri, RDFS.seeAlso):
-            path = _file_path(see)
-            if path is None:
-                continue
+    parsed: dict[Path, tuple[Graph, str | None]] = {}
+
+    def data(path: Path) -> tuple[Graph, str | None]:
+        if path not in parsed:
+            g, error = Graph(), None
             try:
                 g.parse(path, format="turtle")
             except Exception as e:  # missing or malformed preset data
                 error = f"{path.name}: {e}".splitlines()[0][:200]
-        label = manifest_graph.value(uri, RDFS.label) or g.value(uri, RDFS.label)
+            parsed[path] = (g, error)
+        return parsed[path]
+
+    for uri in sorted({s for s in manifest_graph.subjects(RDF.type, PSET.Preset) if isinstance(s, URIRef)}):
+        applies = manifest_graph.value(uri, LV2.appliesTo)
+        if applies is None:
+            continue
+        graphs, error = [], None
+        for see in manifest_graph.objects(uri, RDFS.seeAlso):
+            path = _file_path(see)
+            if path is None:
+                continue
+            graph, why = data(path)
+            graphs.append(graph)
+            error = why or error
+        label = manifest_graph.value(uri, RDFS.label) or next(
+            (v for g in graphs if (v := g.value(uri, RDFS.label)) is not None), None)
         values = {}
-        for node in g.objects(uri, LV2.port):
-            sym, val = g.value(node, LV2.symbol), _num(g.value(node, PSET.value))
+        for node, graph in ((n, gr) for gr in graphs for n in gr.objects(uri, LV2.port)):
+            sym, val = graph.value(node, LV2.symbol), _num(graph.value(node, PSET.value))
             if sym is not None and val is not None:
                 values[str(sym)] = val
         file_path = _file_path(uri) if "#" not in str(uri) else None
