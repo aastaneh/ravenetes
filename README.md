@@ -643,6 +643,33 @@ A rig file is one or more YAML documents of four kinds.
 
 See [How devices are identified](#how-devices-are-identified).
 
+**Hardware synths: presets.** A Device can name its sounds, and a rig
+picks one. r7s sends it to the device's MIDI input when the rig starts, and
+again whenever you plug the device back in:
+
+```yaml
+kind: Device
+metadata: {name: fm1}
+spec:
+  usb: "1209:0001"
+  presets:
+    glass: {program: 21}                  # preset 22 on the synth (program changes count from 0)
+    dark-glass: {program: 21, cc: {74: 40}}
+  presetDelay: 1                          # seconds to let it boot after it appears (default 1)
+---
+kind: Rig
+spec:
+  devices:
+    - {device: fm1, preset: glass}
+```
+
+A preset is MIDI, the same as an [App preset](#app-presets): `channel`
+(default 1), `bank`, `program`, `cc` and raw `midi`. It goes to the
+device's first MIDI input, with no MIDI connection needed in the rig.
+Changes you make on the synth afterwards stand until the rig changes the
+preset or the device reappears. `r7sctl describe rig` shows each one as
+Sent or Waiting, with the reason.
+
 ### `Rig`: plugins, parameters and cables
 
 ```yaml

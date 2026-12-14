@@ -165,6 +165,52 @@ no Device object for it.
 You can reference hardware inline without an alias: `usb/1235:8210/capture_l`
 or `pci/8086:a171/playback_1`.
 
+#### Device presets (hardware synths)
+
+A hardware synth in a rig needs its sound picked as much as a plugin does.
+A Device names its presets, like an App; a rig picks one per device:
+
+```yaml
+kind: Device
+metadata: {name: fm1}
+spec:
+  usb: "1209:0001"
+  presets:
+    glass: {program: 21}            # deviant: preset 22 (program changes count from 0)
+    dark-glass: {program: 21, cc: {74: 40}}
+  presetDelay: 1                    # seconds after it appears, before sending (default 1)
+---
+kind: Rig
+spec:
+  devices:
+    - {device: fm1, preset: glass}
+```
+
+- **The same MIDI presets as Apps** (`channel`, `bank`, `program`, `cc`,
+  `midi`; the shared model is `MidiPreset`). No `args`: there's no command.
+- **Names on the Device, choice in the Rig.** The Device file is
+  per-machine and knows the synth's numbering; a rig says `glass`, so it
+  stays portable, the way Device aliases keep hardware IDs out of rigs.
+- **Where it goes:** from r7s's own sequencer port to the device's first
+  MIDI input (`midi_playback_1`), with no rig connection needed. r7s
+  subscribes that port to the device's input first and leaves it: a kernel
+  MIDI port opens its device only while something subscribes to it, and a
+  direct event to it otherwise fails with "No such device" (found on the
+  FM-1). Events are still addressed to that one input. Later ports (often a DIN thru) aren't sent to, so a
+  preset never reaches a synth chained behind.
+- **When:** once the device's MIDI input exists and has for `presetDelay`
+  seconds, then once per appearance. Unplugging and plugging it back in
+  (a new sequencer address, or a reappearance after absence) sends again,
+  as does an apply that changes the rig's preset or the preset's messages.
+  Nothing else does: tweaks made on the synth afterwards stand, as with
+  Apps. Plugins don't restart for any of this.
+- **Status:** `r7sctl describe rig` lists each device preset as Sent,
+  Waiting (and why: not connected, no MIDI input, the delay) or Error; the
+  log records `PresetLoaded` for `device/<name>`.
+- **Validation:** tier 1 checks that the Device exists and names that
+  preset, and that a rig lists each device once; tier 2 that the device is
+  connected and has a MIDI input.
+
 ### PluginHost
 
 How plugins are run. A PluginHost names a configured **driver** (the program
@@ -1601,3 +1647,4 @@ perPlugin` is unchanged (every plugin alone), and is now the default.
 | Stopping an app | `WM_DELETE_WINDOW` first, so programs save state, then SIGTERM, then SIGKILL |
 | Windows plugins on a shared Carla host | Each in a Carla helper of its own, so a crash in Carla's bridge code takes down one plugin, not the host; native plugins still share. No setting for now |
 | Default Carla `process` | `perPlugin` (was `shared`): a crash stops one plugin; about 15 MB and 1.5 % of a core per plugin. `shared` is opt-in |
+| Hardware synth presets | Named on the Device (`presets`, the App preset model without `args`); a Rig picks one per device in `devices:`. Sent from r7s's own sequencer port to the device's first MIDI input `presetDelay` after it appears, once per appearance and on a changed preset |

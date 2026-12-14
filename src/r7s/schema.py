@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from enum import Enum
-from typing import Annotated, Any, Literal, Union
+from typing import Annotated, Any, ClassVar, Literal, Union
 
 from pydantic import (
     BaseModel,
@@ -117,6 +117,48 @@ def param_initial(v: ParamValue) -> bool | float | str | None:
 # --- Device --------------------------------------------------------------
 
 
+MidiByte = Annotated[int, Field(ge=0, le=127)]
+
+
+class MidiPreset(Model):
+    """A named sound picked with MIDI: a Device's (hardware synth) or, with
+    `args` added, an App's. Sent in order: bank, program, CCs, raw."""
+
+    channel: int = Field(1, ge=1, le=16)
+    bank: int | None = Field(None, ge=0, le=16383)  # CC 0 (MSB) and CC 32 (LSB)
+    program: MidiByte | None = None
+    cc: dict[MidiByte, MidiByte] = Field(default_factory=dict)  # in the order written
+    midi: list[str] = Field(default_factory=list)  # raw messages, as hex
+
+    EMPTY: ClassVar[str] = "a preset needs at least one of 'program', 'bank', 'cc' or 'midi'"
+
+    @field_validator("midi")
+    @classmethod
+    def _hex(cls, v: list[str]) -> list[str]:
+        for msg in v:
+            try:
+                data = bytes.fromhex(msg)
+            except ValueError:
+                raise ValueError(f"{msg!r} isn't MIDI bytes in hex (like \"B0 4A 28\")") from None
+            if not data or data[0] < 0x80:
+                raise ValueError(f"{msg!r} doesn't start with a MIDI status byte (80-FF)")
+        return v
+
+    @model_validator(mode="after")
+    def _something(self) -> MidiPreset:
+        if not self.has_content:
+            raise ValueError(self.EMPTY)
+        return self
+
+    @property
+    def sends_midi(self) -> bool:
+        return self.bank is not None or self.program is not None or bool(self.cc) or bool(self.midi)
+
+    @property
+    def has_content(self) -> bool:
+        return self.sends_midi
+
+
 class DeviceSpec(Model):
     usb: str | None = None
     pci: str | None = None
@@ -125,6 +167,9 @@ class DeviceSpec(Model):
     # Pick one endpoint when the device has several (e.g. "Speaker", "HDMI1").
     capture: str | None = None
     playback: str | None = None
+    # A hardware synth's named sounds, sent to its MIDI input when a rig picks one.
+    presets: dict[Name, MidiPreset] = Field(default_factory=dict)
+    preset_delay: float = Field(1.0, alias="presetDelay", ge=0, le=60)
 
     @field_validator("usb", "pci")
     @classmethod
@@ -215,10 +260,26 @@ class Connections(Model):
     midi: list[Connection] = Field(default_factory=list)
 
 
+class RigDevice(Model):
+    """A hardware Device this rig sets up: which of its presets to load."""
+
+    device: Name
+    preset: Name
+
+
 class RigSpec(Model):
     host: Name | None = None  # PluginHost for plugins that don't set their own
     plugins: list[PluginSpec] = Field(default_factory=list)
     connections: Connections = Field(default_factory=Connections)
+    devices: list[RigDevice] = Field(default_factory=list)
+
+    @field_validator("devices")
+    @classmethod
+    def _each_device_once(cls, v: list[RigDevice]) -> list[RigDevice]:
+        names = [d.device for d in v]
+        if (twice := sorted({n for n in names if names.count(n) > 1})):
+            raise ValueError(f"each device can be listed once: {', '.join(twice)}")
+        return v
 
 
 # --- ActiveRig / Config --------------------------------------------------
@@ -379,40 +440,16 @@ class AppMidi(Model):
     via: Literal["alsa"] = "alsa"  # the program reads the ALSA sequencer; r7s gives it {midi}
 
 
-MidiByte = Annotated[int, Field(ge=0, le=127)]
-
-
-class AppPreset(Model):
+class AppPreset(MidiPreset):
     """A named sound for an App: MIDI sent after it starts, and/or flags."""
 
-    channel: int = Field(1, ge=1, le=16)
-    bank: int | None = Field(None, ge=0, le=16383)  # CC 0 (MSB) and CC 32 (LSB)
-    program: MidiByte | None = None
-    cc: dict[MidiByte, MidiByte] = Field(default_factory=dict)  # in the order written
-    midi: list[str] = Field(default_factory=list)  # raw messages, as hex
     args: list[str] = Field(default_factory=list)  # added to the end of the command
 
-    @field_validator("midi")
-    @classmethod
-    def _hex(cls, v: list[str]) -> list[str]:
-        for msg in v:
-            try:
-                data = bytes.fromhex(msg)
-            except ValueError:
-                raise ValueError(f"{msg!r} isn't MIDI bytes in hex (like \"B0 4A 28\")") from None
-            if not data or data[0] < 0x80:
-                raise ValueError(f"{msg!r} doesn't start with a MIDI status byte (80-FF)")
-        return v
-
-    @model_validator(mode="after")
-    def _something(self) -> AppPreset:
-        if self.bank is None and self.program is None and not self.cc and not self.midi and not self.args:
-            raise ValueError("a preset needs at least one of 'program', 'bank', 'cc', 'midi' or 'args'")
-        return self
+    EMPTY: ClassVar[str] = "a preset needs at least one of 'program', 'bank', 'cc', 'midi' or 'args'"
 
     @property
-    def sends_midi(self) -> bool:
-        return self.bank is not None or self.program is not None or bool(self.cc) or bool(self.midi)
+    def has_content(self) -> bool:
+        return self.sends_midi or bool(self.args)
 
 
 class AppSpec(Model):

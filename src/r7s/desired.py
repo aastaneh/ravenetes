@@ -80,6 +80,20 @@ class DesiredEdge:
         return self.src is not None and self.dst is not None
 
 
+@dataclass(frozen=True)
+class DesiredDevicePreset:
+    """A hardware Device's preset the active rig picks (docs/DESIGN.md,
+    Device presets): where to send it, or why it can't be sent yet."""
+
+    device: str
+    preset: str
+    messages: tuple[bytes, ...]
+    delay: float
+    note: str  # "program 21", for events
+    dest: tuple[int, int] | None  # the device's first MIDI input, while it's there
+    waiting: str | None = None  # why dest is None
+
+
 @dataclass
 class Desired:
     rig: str | None = None
@@ -88,6 +102,7 @@ class Desired:
     edges: list[DesiredEdge] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
     devices: dict[str, DeviceResolution] = field(default_factory=dict)
+    device_presets: dict[str, DesiredDevicePreset] = field(default_factory=dict)
 
 
 def to_float(plugin: Plugin, symbol: str, value) -> float | None:
@@ -110,6 +125,32 @@ def resolve_devices(
         else:
             s = d.spec
             out[r.name] = hw.resolve_spec(s)
+    return out
+
+
+def _device_presets(rig: Rig, resources: LoadResult,
+                    resolved: dict[str, DeviceResolution]) -> dict[str, DesiredDevicePreset]:
+    from .apps import describe_preset, preset_messages  # noqa: PLC0415
+
+    specs = {r.name: r.resource.spec for r in resources.of_kind("Device")}
+    out = {}
+    for d in rig.spec.devices:
+        spec = specs.get(d.device)
+        preset = spec.presets.get(d.preset) if spec else None
+        if spec is None or preset is None:
+            continue  # validation reports it
+        res = resolved.get(d.device)
+        dest, waiting = None, None
+        if res is None or not res.present:
+            waiting = (res.errors.get("device") if res else None) or "not connected"
+        elif res.midi is None:
+            waiting = res.midi_error or "its MIDI ports are unknown"
+        elif not res.midi.get("playback"):
+            waiting = f"{res.label} has no MIDI input"
+        else:
+            dest = res.midi["playback"][0].seq.address
+        out[d.device] = DesiredDevicePreset(d.device, d.preset, preset_messages(preset), spec.preset_delay,
+                                            describe_preset(preset), dest, waiting)
     return out
 
 
@@ -138,6 +179,7 @@ def compute_desired(
 
     from .apps import app_plugin, app_specs, describe_preset, preset_messages  # noqa: PLC0415
 
+    desired.device_presets = _device_presets(rig, resources, desired.devices)
     apps = app_specs(resources)
     for p in rig.spec.plugins:
         if p.app is not None:

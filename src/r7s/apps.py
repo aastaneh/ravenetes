@@ -15,7 +15,7 @@ from pathlib import Path
 from .backend.base import client_name
 from .loader import LoadResult
 from .lv2.model import Plugin, Port
-from .schema import AppPreset, AppSpec
+from .schema import AppSpec, MidiPreset
 
 MIDI_IN = "midi_in"
 
@@ -34,7 +34,7 @@ def app_plugin(name: str, spec: AppSpec) -> Plugin:
     return Plugin(uri=f"app:{name}", name=name, bundle="", format="app", ui_types=["app"], ports=ports)
 
 
-def preset_messages(p: AppPreset) -> tuple[bytes, ...]:
+def preset_messages(p: MidiPreset) -> tuple[bytes, ...]:
     """The MIDI a preset sends, in order: bank, program, CCs, raw."""
     ch = p.channel - 1
     out = []
@@ -47,7 +47,7 @@ def preset_messages(p: AppPreset) -> tuple[bytes, ...]:
     return tuple(out)
 
 
-def describe_preset(p: AppPreset) -> str:
+def describe_preset(p: MidiPreset) -> str:
     """Short, for events: "program 8, cc 74=40"."""
     parts = []
     if p.bank is not None:
@@ -57,7 +57,7 @@ def describe_preset(p: AppPreset) -> str:
     parts += [f"cc {n}={v}" for n, v in p.cc.items()]
     if p.midi:
         parts.append(f"{len(p.midi)} raw message(s)")
-    if p.args:
+    if getattr(p, "args", None):  # Apps only
         parts.append("args " + " ".join(p.args))
     return ", ".join(parts)
 

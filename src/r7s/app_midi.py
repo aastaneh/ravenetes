@@ -27,6 +27,9 @@ log = logging.getLogger(__name__)
 Address = tuple[int, int]
 
 
+PRESET_PORT = "r7s presets"  # the port Device presets are sent from
+
+
 class SeqPorts:
     """The sequencer operations AppMidi needs; tests replace it."""
 
@@ -101,6 +104,8 @@ class AppMidi:
         self._mine: dict[str, Address] = {}  # app plugin id -> r7s's port for it
         self._links: dict[str, set[tuple[Address, Address]]] = {}  # links r7s made, per app
         self._input_since: dict[str, tuple[Address, float]] = {}  # app id -> (its input, first seen)
+        self._preset_port: Address | None = None  # r7s's port for Device presets
+        self._preset_links: set[Address] = set()  # device inputs it's subscribed to
 
     def _seq(self) -> SeqPorts | None:
         if self._ports is None:
@@ -163,6 +168,33 @@ class AppMidi:
             return f"can't send to {plugin_id}: {e}"
         return None
 
+    def send_to(self, dest: Address, messages: tuple[bytes, ...]) -> str | None:
+        """Send MIDI from r7s's preset port straight to any input, such as a
+        hardware synth's (Device presets). Returns why it failed, or None."""
+        seq = self._seq()
+        if seq is None:
+            return self.error
+        if self._preset_port is None:
+            try:
+                self._preset_port = seq.create(PRESET_PORT)
+            except Exception as e:  # noqa: BLE001
+                return f"can't create the sequencer port for presets: {e}"
+        if dest not in self._preset_links:
+            # A hardware port (a kernel client) only opens its device while
+            # something subscribes to it; without that, a direct event fails
+            # with "No such device". The link stays: events are still sent to
+            # `dest` only, and replugging makes a new address.
+            try:
+                seq.link(self._preset_port, dest)
+                self._preset_links.add(dest)
+            except Exception:  # noqa: BLE001 - a program's own port takes direct events anyway
+                pass
+        try:
+            seq.send(PRESET_PORT, dest, messages)
+        except Exception as e:  # noqa: BLE001 - e.g. the device went away
+            return f"can't send to {dest[0]}:{dest[1]}: {e}"
+        return None
+
     def sync(self, plugin_id: str, pid: int | None, sources: list[Address]) -> tuple[set[Address], str | None]:
         """Connect `sources` into the app; drop links r7s made that aren't
         wanted. Returns (sources the app hears now, why others aren't)."""
@@ -218,3 +250,5 @@ class AppMidi:
         if self._ports is not None:
             self._ports.close()
             self._ports = None
+        self._preset_port = None
+        self._preset_links.clear()

@@ -65,10 +65,12 @@ def validate_structure(
         default=default_host(result),
     )
     apps = {r.name for r in result.of_kind("App")} | known.apps
+    device_specs = {r.name: r.resource.spec for r in result.of_kind("Device")}
     out: list[Diagnostic] = []
 
     for r in result.of_kind("Rig"):
         out.extend(_check_rig(r, devices, hosts, ref_sev, apps))
+        out.extend(_check_rig_devices(r, devices, device_specs, ref_sev))
 
     for h in result.of_kind("PluginHost"):
         spec: PluginHostSpec = h.resource.spec
@@ -109,6 +111,23 @@ def validate_structure(
                 msg = (f"jalvPath is deprecated; apply a PluginHost named {BUILTIN_HOST!r} with "
                        "spec.jalv.path instead")
             out.append(c.diag("warning", msg, ("spec", "jalvPath")))
+    return out
+
+
+def _check_rig_devices(r: Loaded, devices: set[str], specs: dict, ref_sev: str) -> list[Diagnostic]:
+    """A rig's `devices:`: each names a Device, and one of its presets. A
+    Device known only by name (stored in the daemon) has its presets checked
+    at apply, where the daemon sees it whole."""
+    out = []
+    for i, d in enumerate(r.resource.spec.devices):
+        path = ("spec", "devices", i)
+        if d.device not in devices:
+            out.append(r.diag(ref_sev, f"no Device named {d.device!r}" + _close(d.device, devices), (*path, "device")))
+        elif d.device in specs:
+            presets = specs[d.device].presets
+            if d.preset not in presets:
+                have = f"; it has: {', '.join(presets)}" if presets else "; it has none (add 'presets:' to the Device)"
+                out.append(r.diag("error", f"Device {d.device!r} has no preset {d.preset!r}" + have, (*path, "preset")))
     return out
 
 
@@ -348,6 +367,8 @@ def used_device_sides(resources: LoadResult) -> dict[str, set[str]]:
             for v in p.parameters.values():
                 if isinstance(v, ParamMapping) and v.cc is not None and v.device:
                     used.setdefault(v.device, set()).add("cc")
+        for d in spec.devices:
+            used.setdefault(d.device, set()).add("preset")
     return used
 
 
@@ -377,6 +398,9 @@ def validate_hardware(incoming: LoadResult, combined: LoadResult, hw, hw_error: 
         for side in ("capture", "playback"):
             if side in sides and side in res.errors:
                 out.append(r.diag("warning", res.errors[side], ("spec", side), tier=2))
+        if "preset" in sides and res.midi is not None and not res.midi.get("playback"):
+            out.append(r.diag("warning", f"{res.label} has no MIDI input to send its preset to",
+                              ("spec", s.bus), tier=2))
         for side, word in (("midi_capture", "inputs"), ("midi_playback", "outputs")):
             if side not in sides and not (side == "midi_capture" and "cc" in sides):
                 continue

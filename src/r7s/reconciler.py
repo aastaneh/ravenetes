@@ -135,6 +135,7 @@ class Reconciler:
         self.app_midi_status: dict[str, tuple[set, str | None]] = {}
         self.app_presets: dict[str, dict] = {}  # app id -> {name, state, reason, key}
         self._preset_due: float | None = None  # when a waiting app preset is next due
+        self.device_presets: dict[str, dict] = {}  # Device -> {preset, state, reason, key, seen}
         self.world: PluginWorld | None = None
         self._world_rev = -1
         self.hw: Hardware | None = None
@@ -462,6 +463,7 @@ class Reconciler:
         # 5b. MIDI into apps, over the sequencer; then their presets
         self._sync_app_midi(desired)
         self._sync_app_presets(desired, now)
+        self._sync_device_presets(desired, now)
 
         # 6. MIDI CC routes (the router thread does the I/O)
         routes, problems = cc_routes(desired)
@@ -546,6 +548,42 @@ class Reconciler:
                        f"{want.preset_label}: {want.app_preset_note}")
         with self.lock:
             self._preset_due = due
+
+    def _sync_device_presets(self, desired: Desired, now: float) -> None:
+        """Send each hardware Device's preset the rig picks, `presetDelay`
+        after the device's MIDI input appears; once per appearance, and again
+        when the preset changes (docs/DESIGN.md, Device presets)."""
+        for name in [d for d in self.device_presets if d not in desired.device_presets]:
+            del self.device_presets[name]
+        due = None
+        for name, want in desired.device_presets.items():
+            st = self.device_presets.setdefault(name, {})
+            st["preset"] = want.preset
+            if want.dest is None:  # gone: the next appearance sends again
+                st.update(state="Waiting", reason=want.waiting, key=None, seen=None)
+                continue
+            if st.get("seen") is None or st["seen"][0] != want.dest:
+                st["seen"] = (want.dest, now)  # (re)appeared, perhaps at a new address
+                st["key"] = None
+            key = (want.dest, want.messages)
+            if st.get("key") == key:
+                continue
+            if self.app_midi is None:
+                st.update(state="Waiting", reason="r7sd has no ALSA sequencer access")
+                continue
+            ready_at = st["seen"][1] + want.delay
+            if now < ready_at:
+                st.update(state="Waiting", reason=f"giving it {want.delay:g} s to start up")
+                due = min(due or ready_at, ready_at)
+                continue
+            if (why := self.app_midi.send_to(want.dest, want.messages)) is not None:
+                st.update(state="Error", reason=why)
+                continue
+            st.update(state="Sent", reason=None, key=key)
+            self.event("device", "PresetLoaded", f"device/{name}", f"{want.preset}: {want.note}")
+        if due is not None:
+            with self.lock:
+                self._preset_due = min(self._preset_due or due, due)
 
     def request_window(self, plugin: str, open_: bool, source: str, timeout: float = 10.0) -> tuple[int, dict]:
         """Called from API threads. Live state only: the YAML and what the
@@ -871,6 +909,8 @@ class Reconciler:
                 phase=phase, active=True, observedGeneration=desired.generation,
                 xruns=self.rig_xruns.get(desired.rig, 0),
                 plugins=plugins, connections=conns, errors=list(desired.errors),
+                devicePresets={name: {k: v for k, v in st.items() if k not in ("key", "seen")}
+                               for name, st in self.device_presets.items()},
             )
         hosts = self._hosts_status()
         status = {

@@ -330,6 +330,11 @@ def register(main: click.Group) -> None:  # noqa: C901 (one place for all comman
                 click.echo("\nConnections:")
                 rows = [["  " + c["from"], c["to"], c["state"], c.get("reason") or ""] for c in st["connections"]]
                 click.echo(_table(rows, ["  FROM", "TO", "STATE", "REASON"]))
+            if st.get("devicePresets"):
+                click.echo("\nDevice presets:")
+                rows = [["  " + name, d.get("preset"), d.get("state"), d.get("reason") or ""]
+                        for name, d in st["devicePresets"].items()]
+                click.echo(_table(rows, ["  DEVICE", "PRESET", "STATE", "REASON"]))
         elif k == "Device":
             click.echo(f"Present:     {'yes' if st.get('present') else 'no'}")
             if st.get("device"):
