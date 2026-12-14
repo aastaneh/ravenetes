@@ -358,6 +358,7 @@ How VST3s differ from LV2 in a rig:
 - **Ports** are `input_1`, `input_2`, `output_1`, … and `midi_in`.
 - **Presets are `.vstpreset` files** (see below), not LV2 preset labels.
 - **Windows-only plugins** run through Wine; see below.
+- **VST2 plugins** work the same way, with `vst2:`; see below.
 
 ### Saving a VST3's sound: presets
 
@@ -395,11 +396,11 @@ The first time r7s sees a VST3 (or after it's upgraded) it loads it once in
 Carla to read its ports and parameters, which takes a second or two; the
 result is cached in `~/.cache/r7s/vst3`.
 
-### Windows VST3 plugins (Wine, experimental)
+### Windows plugins (Wine, experimental)
 
-Many great free plugins are Windows-only. Carla can run 64-bit Windows VST3
-plugins through Wine, and r7s uses that: in a rig they look like any other
-VST3 (parameters, CC mappings, MIDI, windows, the tray).
+Many great free plugins are Windows-only. Carla can run Windows VST3 and
+VST2 plugins through Wine, and r7s uses that: in a rig they look like any
+other plugin (parameters, CC mappings, MIDI, windows, the tray).
 
 1. **Install Wine and Carla's Windows bridge:**
 
@@ -438,9 +439,44 @@ plugins to misbehave under Wine. Not yet supported:
 - **Saving presets** with `r7sctl preset save`. It needs the plugin's class
   ID, which r7s can't read from a Windows plugin. Loading `.vstpreset`
   files works.
-- **32-bit Windows plugins.**
-- **VST2 `.dll` plugins,** which many free Windows plugins are. That's
-  coming next.
+
+32-bit Windows plugins work as well; see VST2 below for the extra packages.
+
+### VST2 plugins
+
+VST2 plugins work like VST3s, with a `vst2:` key on a Carla host: Linux ones
+(`.so`) and Windows ones (`.dll`, 64- or 32-bit, through Wine as above). A
+VST2's name is its file name without `.so`/`.dll`:
+
+```bash
+r7sctl plugins list --vst2                    # NAME, PLATFORM, PATH
+r7sctl plugins inspect 'vst2:Delay Lama'
+```
+
+```yaml
+- {id: lama, vst2: Delay Lama, host: carla, parameters: {vowel: 0.3}}
+- {id: verb, vst2: MVerb-vst, host: carla, parameters: {mix: 0.4}}
+```
+
+r7s looks in `$VST_PATH`, or `~/.vst`, `/usr/local/lib/vst`, `/usr/lib/vst`,
+then the Wine prefix's `Common Files/VST2`, `VSTPlugins` and
+`Steinberg/VstPlugins` folders under `Program Files` and `Program Files
+(x86)`, including their subfolders. A Windows VST2 that comes as a bare
+`.dll` (no installer) goes in `~/.wine/drive_c/Program Files/Common
+Files/VST2` if it's 64-bit, or `Program Files (x86)/Common Files/VST2` if
+it's 32-bit; `plugins list --vst2` shows which it is.
+
+**32-bit Windows plugins** (many free ones from the 2000s) also need Carla's
+32-bit bridge, and Wine's 32-bit part (`wine32:i386`, installed above):
+
+```bash
+sudo apt install carla-bridge-win32 carla-bridge-wine32
+```
+
+r7s runs them with Wine's 32-bit loader, through a small launcher it writes
+in `$XDG_RUNTIME_DIR/r7s-wine` (Ubuntu's `wine` runs 32-bit programs in a way
+Carla's bridge can't use). VST2 presets (`.fxp`/`.fxb`) aren't supported
+yet; the plugin's own window can still load and change them.
 
 ---
 
@@ -851,8 +887,8 @@ r7s is architecture-independent (Python, plus a jalv you build on the Pi).
   close (any X11 one does); otherwise r7s falls back to SIGTERM, and a
   program that only saves on window close won't save.
 - **LV2, plus VST3 on Carla hosts.** VST3s take 0–1 parameter values;
-  64-bit Windows VST3s run through Wine (experimental); VST2 and 32-bit
-  Windows plugins don't load yet. CLAP is reserved in the
+  Windows plugins (VST3 and VST2, 64- and 32-bit) run through Wine
+  (experimental). VST2s take no `preset:` yet. CLAP is reserved in the
   schema; see the roadmap.
 - **PipeWire for hardware.** Under plain jackd, plugins and plugin-to-plugin
   cables work, but hardware connections can't be resolved.

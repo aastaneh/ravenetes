@@ -232,28 +232,54 @@ JACKBRIDGE_HINT = ("sudo apt install carla-bridge-wine64; on Ubuntu 26.04 it col
                    "sudo dpkg -i --force-overwrite /var/cache/apt/archives/carla-bridge-wine64_*.deb")
 
 
-def check_wine(lib_dir: Path) -> list[Check]:
-    """Windows plugins: Wine, Carla's Windows bridge, and the library that
-    connects it to JACK (only needed if you use Windows plugins)."""
+def _windows_plugins() -> dict[str, int]:
+    """How many Windows plugins of each platform the Wine prefix holds."""
     from . import vst3  # noqa: PLC0415
 
+    found = [*vst3._bundles(Path(os.path.expanduser(vst3.wine_vst3_dir())))]
+    for d in vst3.wine_vst2_dirs():
+        found.extend(vst3._bundles(Path(os.path.expanduser(d)), "vst2"))
+    counts: dict[str, int] = {}
+    for q in found:
+        kind = vst3.platform_of(q)
+        counts[kind] = counts.get(kind, 0) + 1
+    return counts
+
+
+def check_wine(lib_dir: Path) -> list[Check]:
+    """Windows plugins: Wine, Carla's Windows bridges (64- and 32-bit), and
+    the libraries that connect them to JACK (only needed if you use Windows
+    plugins). A missing part is a warning when the Wine prefix holds plugins
+    that need it."""
+    from .backend.carla_host import WINE32_LOADER  # noqa: PLC0415
+
+    counts = _windows_plugins()
+    n64, n32 = counts.get("win64", 0), counts.get("win32", 0)
+    sev = "warn" if n64 + n32 else "info"
+    why = (f" ({n64 + n32} Windows plugin(s) in the Wine prefix: {n64} 64-bit, {n32} 32-bit)" if n64 + n32
+           else " (only needed for Windows plugins)")
     wine = shutil.which(os.environ.get("R7S_WINE", "wine"))
-    win_dir = Path(os.path.expanduser(vst3.wine_vst3_dir()))
-    have = sorted(q.name for q in vst3._bundles(win_dir)) if win_dir.is_dir() else []
-    sev = "warn" if have else "info"
-    why = f" ({len(have)} Windows VST3 plugin(s) in {win_dir})" if have else " (only needed for Windows plugins)"
     if wine is None:
         return [Check("wine", sev, "not installed" + why, WINE_HINT)]
     rc, out = _run([wine, "--version"], 20)
     out_ = [Check("wine", "ok", (out.strip() if rc == 0 else wine) + why.replace(" (only needed", " (for"))]
-    bridge, jackbridge = lib_dir / "carla-bridge-win64.exe", lib_dir / "jackbridge-wine64.dll"
-    if not bridge.exists():
-        out_.append(Check("carla wine bridge", sev, f"{bridge} is missing", "sudo apt install carla-bridge-win64"))
-    elif not jackbridge.exists():
-        out_.append(Check("carla wine bridge", sev, f"{jackbridge} is missing: Windows plugins can't reach JACK",
-                          JACKBRIDGE_HINT))
-    else:
-        out_.append(Check("carla wine bridge", "ok", f"{bridge.name} and {jackbridge.name}"))
+    for bits, n, hint_exe, hint_lib in (
+            ("64", n64, "sudo apt install carla-bridge-win64", JACKBRIDGE_HINT),
+            ("32", n32, "sudo apt install carla-bridge-win32", "sudo apt install carla-bridge-wine32")):
+        name = "carla wine bridge" if bits == "64" else "carla 32-bit wine bridge"
+        s_ = "warn" if n else "info"
+        bridge, jackbridge = lib_dir / f"carla-bridge-win{bits}.exe", lib_dir / f"jackbridge-wine{bits}.dll"
+        if not bridge.exists():
+            out_.append(Check(name, s_, f"{bridge} is missing", hint_exe))
+        elif not jackbridge.exists():
+            out_.append(Check(name, s_, f"{jackbridge} is missing: {bits}-bit Windows plugins can't reach JACK",
+                              hint_lib))
+        else:
+            out_.append(Check(name, "ok", f"{bridge.name} and {jackbridge.name}"))
+    if not os.access(WINE32_LOADER, os.X_OK):
+        out_.append(Check("wine 32-bit loader", "warn" if n32 else "info",
+                          f"{WINE32_LOADER} is missing: 32-bit Windows plugins may not reach JACK",
+                          "sudo apt install wine32:i386"))
     return out_
 
 

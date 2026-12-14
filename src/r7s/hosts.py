@@ -33,7 +33,7 @@ class Capabilities:
 DRIVERS: dict[str, Capabilities] = {
     "jalv": Capabilities(frozenset({"lv2"}), ui=False, presets=True),
     # VST2 isn't wired up yet; CLAP needs a newer Carla than Ubuntu's 2.5.10.
-    "carla": Capabilities(frozenset({"lv2", "vst3"}), ui=True, presets=True),
+    "carla": Capabilities(frozenset({"lv2", "vst3", "vst2"}), ui=True, presets=True),
     "mod-host": Capabilities(frozenset({"lv2"}), ui=False, presets=False, implemented=False),
     # Standalone programs (App): built in, never written as a PluginHost.
     "app": Capabilities(frozenset({"app"}), ui=True, presets=False),
@@ -44,13 +44,16 @@ def jack_port_name(driver: str, plugin: Plugin, port: Port) -> str:
     """The JACK port a driver registers for a plugin's port.
 
     jalv uses the symbol. Carla uses the port's name for audio and CV, and
-    its own `events-in`/`events-out` when the plugin has exactly one MIDI
-    port in that direction (several MIDI ports keep their names).
+    its own `events-in`/`events-out` when an LV2 has exactly one MIDI port
+    in that direction (several MIDI ports keep their names). A VST3's or
+    VST2's port names are already Carla's (r7s.vst3).
     """
     if driver == "app":
         return port.name  # the program's own port name (PipeWire's ALSA plugin: output_FL, ...)
     if driver != "carla":
         return port.symbol
+    if plugin.format != "lv2":
+        return port.name
     if port.type == "midi":
         same = [q for q in plugin.ports if q.type == "midi" and q.direction == port.direction]
         if len(same) == 1:

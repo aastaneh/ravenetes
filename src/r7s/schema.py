@@ -162,7 +162,7 @@ class DeviceSpec(Model):
 
 # --- Rig -----------------------------------------------------------------
 
-PLUGIN_FORMATS = ("lv2", "vst3", "clap", "app")
+PLUGIN_FORMATS = ("lv2", "vst3", "vst2", "clap", "app")
 
 
 class PluginSpec(Model):
@@ -170,6 +170,7 @@ class PluginSpec(Model):
     host: Name | None = None  # PluginHost; overrides the Rig's host
     lv2: str | None = None
     vst3: str | None = None
+    vst2: str | None = None  # a VST2's file name without .so/.dll, or a path
     clap: str | None = None
     app: Name | None = None  # an App resource: a standalone program, not a plugin
     bundle: str | None = None
@@ -183,7 +184,7 @@ class PluginSpec(Model):
     def _one_format(self) -> PluginSpec:
         set_ = [f for f in PLUGIN_FORMATS if getattr(self, f)]
         if len(set_) != 1:
-            raise ValueError("set exactly one of 'lv2', 'vst3', 'clap' (plugins) or 'app' (an App)")
+            raise ValueError("set exactly one of 'lv2', 'vst3', 'vst2', 'clap' (plugins) or 'app' (an App)")
         if self.app is not None:
             if self.host is not None:
                 raise ValueError("an app doesn't run on a PluginHost; remove 'host'")

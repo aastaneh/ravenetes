@@ -172,8 +172,8 @@ def compute_desired(
             desired.errors.append(f"{p.id}: host {host} ({hspec.driver}) can't load {p.format} plugins")
             continue
         vst3_preset = None
-        if p.format == "vst3":
-            plugin, why = world.find_vst3(p.vst3)
+        if p.format in ("vst3", "vst2"):
+            plugin, why = world.find_vst(getattr(p, p.format), p.format)
             if plugin is None:
                 desired.errors.append(f"{p.id}: {why}")
                 continue

@@ -1253,11 +1253,10 @@ exercises Wine differently.
   host wrote.
 - **Startup.** The first Windows plugin starts `wineserver`, which can
   take a few seconds; later ones are quick (0.2 s for Supermassive).
-- **Not in the first version:** VST2 `.dll` plugins (many free Windows
-  plugins are VST2-only; r7s has no VST2 support on Linux either), 32-bit
-  Windows plugins (`carla-bridge-win32`, `jackbridge-wine32`), and
-  yabridge (it isn't packaged for Ubuntu, and its stable release has
-  broken mouse input on Wine 9.22 and later).
+- **Not in the first version:** VST2 and 32-bit Windows plugins (both
+  added next; see "VST2 plugins"), and yabridge (it isn't packaged for
+  Ubuntu, and its stable release has broken mouse input on Wine 9.22 and
+  later).
 
 Verified on 2026-12-13 with Valhalla Supermassive 6.0.1 (Windows VST3)
 under Ubuntu's Wine 10.0 and Carla 2.5.10, outside r7s: it loaded through
@@ -1268,6 +1267,68 @@ r7s: found by name in the Wine folder and probed (2.5 s), it ran on a shared
 Carla host after native Vital (`Ready` in 2.8 s); `mix` applied live gave a
 dry note with silence after release at 0 and a -29.3 dB tail 0.6-1.6 s after
 release at 1; `r7sctl window open verb` showed its window at Mix 100 %.
+
+## VST2 plugins
+
+**Status:** Linux VST2s are supported like VST3s; Windows ones (64- and
+32-bit) are experimental, as above. Many free Windows plugins exist only as
+VST2 `.dll` files, often 32-bit ones from the 2000s.
+
+- **In rigs:** a `vst2:` key on a `driver: carla` PluginHost, like `vst3:`:
+  a plugin name or an absolute path. The name is the file's name without
+  `.so`/`.dll` (`vst2: Delay Lama`, `vst2: MVerb-vst`). No `preset:` yet
+  (VST2 presets are `.fxp`/`.fxb` banks; later).
+- **Where r7s looks:** `$VST_PATH`, else `~/.vst`, `/usr/local/lib/vst`,
+  `/usr/lib/vst`, then the Wine prefix's usual VST2 folders: `Common
+  Files/VST2`, `VSTPlugins` and `Steinberg/VstPlugins` under both `Program
+  Files` and `Program Files (x86)`. VST2 folders are often organized by
+  vendor, so each is searched recursively; the first file of a name wins.
+  Carla's own `carla.vst` is skipped.
+- **Platform:** from the file: an ELF `.so` is native (64-bit; a 32-bit
+  `.so` is refused), a `.dll`'s PE header says win64 or win32.
+- **Metadata:** the same Carla probe as VST3 (`--probe PATH PLATFORM
+  FORMAT`, cache shared, `format: vst2` on the `Plugin`). Parameters get
+  symbols from their names and take 0..1, as VST3s do. Carla names a VST2's
+  MIDI ports `event-in`/`event-out` (VST3: `events-in`/`events-out`), so
+  the `Plugin`'s ports carry Carla's names for its format, and
+  `jack_port_name` uses them for every non-LV2 Carla plugin. The code stays in `r7s.vst3`,
+  with a `fmt` argument: lookup, probe and cache are the same for both.
+- **32-bit Windows plugins** need Carla's `carla-bridge-win32.exe` and
+  `jackbridge-wine32.dll` (`sudo apt install carla-bridge-win32
+  carla-bridge-wine32`; they install cleanly). That alone isn't enough on
+  Ubuntu: its `wine` runs 32-bit programs inside a 64-bit process (new
+  WoW64), where the 32-bit `jackbridge-wine32.dll` (a Linux library) can't
+  load, and the bridge stops with "A JACK or Wine library is missing".
+  Wine's classic 32-bit loader (`/usr/lib/i386-linux-gnu/wine/wine`, from
+  `wine32:i386`) loads it, if it shares the prefix's 64-bit `wineserver`
+  (it refuses to start its own 32-bit one in a 64-bit prefix) and that
+  server's desktop process (`explorer.exe`; without it the bridge hangs).
+  So the Carla helper writes a small `wine` launcher into
+  `$XDG_RUNTIME_DIR/r7s-wine/` and hands Carla that folder: it starts the
+  64-bit wineserver (persistent for 30 s) and desktop if they aren't
+  running, then runs the program with the 32-bit loader. Carla starts
+  64-bit bridges with the `wine64` next to it: a script that runs Wine's
+  64-bit loader (not a link: the loader finds its files from the path it
+  was started by, and fails with "could not exec the wine loader").
+  Used only when the 32-bit loader is installed; elsewhere Carla gets
+  plain `wine`.
+- **system-check** adds the 32-bit bridge files and the 32-bit loader
+  (info unless the Wine VST2 folders hold a 32-bit plugin).
+
+Verified on 2026-12-13 with Delay Lama 1.1 (2002, 32-bit VST2) under Wine
+10.0 and Carla 2.5.10, outside r7s, from a cold Wine prefix through the
+launcher: it loaded in 1.1 s (0 in, 2 out, MIDI in/out, 4 parameters, a
+window) and fed Supermassive; three held notes measured -21.6, -19.9 and
+-17.3 dB from Delay Lama and -32.7 to -24.1 dB after the reverb, with a
+-24.2 dB tail 0.2-1.2 s after the last. Then in r7s, from a cold Wine:
+`r7sctl plugins inspect 'vst2:Delay Lama'` found it in `Program Files
+(x86)/Common Files/VST2` and probed it (2.5 s); a rig of Delay Lama into
+Supermassive (VST3, win64, `mix: 0.5`) into the speakers, both on one Carla
+host, was `Ready` in 4.3 s; notes from VirMIDI measured -21.4 to -15.5 dB
+from Delay Lama and -24.1 to -17.8 dB after the reverb, whose tail was still
+-64 dB 4-5 s after the last note (Delay Lama's own: -130 dB); `r7sctl
+window open lama` showed its window. A Linux VST2 (`vst2: MVerb-vst`, from
+dpf-plugins) probed too.
 
 ## Decision log (2026-11-15)
 
@@ -1329,6 +1390,7 @@ release at 1; `r7sctl window open verb` showed its window at Mix 100 %.
 | Rig parameters with a VST3 preset | Only explicit values are sent; others keep the preset's |
 | Standalone programs (emulators, synth apps) | An `App` kind (command, audio, MIDI), machine-specific like Device; rigs use `app: NAME` |
 | Windows plugins | Carla's own Wine bridge (`BINARY_WIN64`), not yabridge: it's in Ubuntu's Carla, needs only Wine, and its windows take input on Wine 10. Same `vst3:` key, detected from the PE header. Experimental |
+| VST2 | Same Carla probe and lookup as VST3 (`vst2:` key); 32-bit Windows plugins through Wine's classic 32-bit loader via a launcher the helper writes, since Ubuntu's WoW64 `wine` can't load Carla's 32-bit jackbridge |
 | App status | Experimental: every program met so far needed its own case. `validate` says so on each App; docs and CLAUDE.md steer to an LV2/VST3 plugin when the instrument has one |
 | App audio | ALSA programs get `PIPEWIRE_ALSA` with `node.name = r7s-<id>` and `node.autoconnect = false`, so r7s wires them like plugins |
 | App MIDI | r7sd makes a sequencer port the program subscribes to at startup (`{midi}`), then connects rig MIDI sources into the program's own port with third-party subscriptions |

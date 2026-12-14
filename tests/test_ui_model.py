@@ -69,3 +69,23 @@ def test_no_active_rig(h):
     h.sync()
     g = build_graph(h.r, h.store)
     assert g["rig"] is None and g["nodes"] == [] and g["rigs"] == ["r"]
+
+
+def test_vst_and_app_plugins_are_not_shown_as_missing(h, tmp_path, monkeypatch):
+    from .test_vst3 import LAMA, VERB, _pe  # noqa: PLC0415
+
+    bundle = tmp_path / "vst3" / "ZamVerb.vst3"
+    bundle.mkdir(parents=True)
+    monkeypatch.setenv("VST3_PATH", str(bundle.parent))
+    lama = _pe(tmp_path / "vst2" / "Delay Lama.dll", 0x014C)
+    monkeypatch.setenv("VST_PATH", str(lama.parent))
+    h.world.vst3_probe = lambda b: LAMA if b == lama else VERB
+    app = "apiVersion: r7s/v1\nkind: App\nmetadata: {name: fm1}\nspec: {command: [fm1-live], audio: {outputs: [out]}}\n"
+    h.put(app + "---" + rig_doc(name="other", plugins=(
+        "[{id: verb, vst3: ZamVerb, host: carla}, {id: lama, vst2: Delay Lama, host: carla}, {id: fm, app: fm1},"
+        " {id: gone, vst2: Nope, host: carla}]")))
+    nodes = {n["id"]: n for n in build_graph(h.r, h.store, "other")["nodes"]}
+    assert {k: (n["installed"], n["title"]) for k, n in nodes.items() if k.startswith("p:")} == {
+        "p:verb": (True, "ZamVerb"), "p:lama": (True, "Delay Lama"), "p:fm": (True, "fm1"),
+        "p:gone": (False, "Nope")}
+    assert [p["symbol"] for p in nodes["p:lama"]["params"]] == ["vowel"]

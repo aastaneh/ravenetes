@@ -232,7 +232,7 @@ def _check_host_support(r: Loaded, p, name: str, hosts: HostNames, path) -> list
     via = f"host {name!r} ({spec.driver})" if name != spec.driver else f"the {name} host"
     if p.format not in caps.formats:
         loads = ", ".join(sorted(caps.formats))
-        hint = "a PluginHost with driver: carla can" if p.format == "vst3" else "no driver loads CLAP yet"
+        hint = "a PluginHost with driver: carla can" if p.format in ("vst3", "vst2") else "no driver loads CLAP yet"
         out.append(r.diag("error", f"{via} can't load {p.format} plugins, only {loads}; pick another host "
                           f"with 'host:' ({hint})", (*path, p.format)))
     if p.preset and not caps.presets:
@@ -415,13 +415,13 @@ def _check_rig_env(r: Loaded, world: PluginWorld, driver_of=lambda p: None, apps
                                                            else "; it defines no presets")
                     out.append(_d(r, "error", f"App {p.app!r} has no preset {p.preset!r}{hint}", (*path, "preset")))
             continue
-        if p.format == "vst3":
+        if p.format in ("vst3", "vst2"):
             driver = driver_of(p)
-            if driver is not None and "vst3" not in DRIVERS[driver].formats:
+            if driver is not None and p.format not in DRIVERS[driver].formats:
                 continue  # tier 1 reported it; don't probe a plugin nothing will load
-            plugin, why = world.find_vst3(p.vst3)
+            plugin, why = world.find_vst(getattr(p, p.format), p.format)
             if plugin is None:
-                out.append(_d(r, "error", why, (*path, "vst3")))
+                out.append(_d(r, "error", why, (*path, p.format)))
                 continue
             resolved[p.id] = plugin
             if p.preset:

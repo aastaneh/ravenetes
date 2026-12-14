@@ -78,7 +78,7 @@ def test_plugin_format_rules():
         - {id: c, vst3: /x.vst3, bundle: ./x}
         """))
     msgs = [m for _, _, m in errors(r)]
-    assert msgs.count("set exactly one of 'lv2', 'vst3', 'clap' (plugins) or 'app' (an App)") == 2
+    assert msgs.count("set exactly one of 'lv2', 'vst3', 'vst2', 'clap' (plugins) or 'app' (an App)") == 2
     assert "'bundle' only applies to lv2 plugins" in msgs
 
 

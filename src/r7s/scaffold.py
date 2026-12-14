@@ -82,15 +82,15 @@ def _connectable(plugin: Plugin) -> dict[str, list[str]]:
 
 
 def _ref(plugin: Plugin) -> dict:
-    """How a rig names the plugin. VST3s go by bundle name when it's in the
-    VST3 paths, and need a Carla host."""
-    if plugin.format != "vst3":
+    """How a rig names the plugin. VST3s and VST2s go by name when it's in
+    their paths, and need a Carla host."""
+    if plugin.format not in ("vst3", "vst2"):
         return {"lv2": plugin.uri}
     from . import vst3  # noqa: PLC0415
 
-    name = Path(plugin.uri).name.removesuffix(".vst3")
-    found, _ = vst3.find(name)
-    return {"vst3": name if found == Path(plugin.uri) else plugin.uri, "host": "carla"}
+    name = vst3.name_of(Path(plugin.uri), plugin.format)
+    found, _ = vst3.find(name, fmt=plugin.format)
+    return {plugin.format: name if found == Path(plugin.uri) else plugin.uri, "host": "carla"}
 
 
 def scaffold_dict(plugin: Plugin, plugin_id: str | None = None) -> dict:
@@ -115,9 +115,10 @@ def scaffold_yaml(plugin: Plugin, plugin_id: str | None = None, indent: int = 0,
         f"{pad}- id: {pid}",
     ]
     ref = _ref(plugin)
-    if "vst3" in ref:
-        lines.append(f"{pad}  vst3: {json.dumps(ref['vst3'])}")
-        lines.append(f"{pad}  host: carla             # a PluginHost with driver: carla; VST3 values are 0..1")
+    if "vst3" in ref or "vst2" in ref:
+        fmt = "vst3" if "vst3" in ref else "vst2"
+        lines.append(f"{pad}  {fmt}: {json.dumps(ref[fmt])}")
+        lines.append(f"{pad}  host: carla             # a PluginHost with driver: carla; {fmt.upper()} values are 0..1")
     else:
         lines.append(f"{pad}  lv2: {json.dumps(plugin.uri)}")
     usable = [p for p in presets if not p.error]

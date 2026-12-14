@@ -63,6 +63,26 @@ def _params(pspec, plugin, managed, want) -> list[dict]:
     return out
 
 
+def _resolve(p, world, want, apps):
+    """The plugin a rig entry names: the one r7s runs when the rig is
+    active, else looked up by format (VST3/VST2 metadata comes from the
+    probe cache). None when it isn't installed."""
+    if want is not None and want.plugin is not None:
+        return want.plugin
+    if p.app is not None:
+        from ..apps import app_plugin  # noqa: PLC0415
+
+        return app_plugin(p.app, apps[p.app]) if p.app in apps else None
+    if world is None:
+        return None
+    if p.lv2:
+        return world.get(p.lv2)
+    if p.vst3 or p.vst2:
+        fmt = "vst3" if p.vst3 else "vst2"
+        return world.find_vst(getattr(p, fmt), fmt)[0]
+    return None
+
+
 def build_graph(reconciler, store, rig_name: str | None = None) -> dict:
     status = reconciler.status or {}
     active = status.get("activeRig")
@@ -93,12 +113,15 @@ def build_graph(reconciler, store, rig_name: str | None = None) -> dict:
     world = reconciler.world
     desired = reconciler.desired if is_active else None
 
+    from ..apps import app_specs  # noqa: PLC0415
+
+    apps = app_specs(resources)
     nodes: dict[str, dict] = {}
     for p in rig.spec.plugins:
-        plugin = world.get(p.lv2) if (world and p.lv2) else None
         st = pstat.get(p.id) or {}
         managed = reconciler.managed.get(p.id) if is_active else None
         want = desired.plugins.get(p.id) if desired else None
+        plugin = _resolve(p, world, want, apps)
         ports_in, ports_out = [], []
         if plugin is not None:
             for q in plugin.ports:
@@ -107,8 +130,8 @@ def build_graph(reconciler, store, rig_name: str | None = None) -> dict:
                     (ports_in if q.direction == "input" else ports_out).append(entry)
         nodes[f"p:{p.id}"] = {
             "id": f"p:{p.id}", "kind": "plugin", "label": p.id,
-            "title": plugin.name if plugin else (p.lv2 or p.vst3 or p.clap),
-            "uri": p.lv2 or p.vst3 or p.clap, "category": plugin.category if plugin else None,
+            "title": plugin.name if plugin else (p.lv2 or p.vst3 or p.vst2 or p.clap or p.app),
+            "uri": p.lv2 or p.vst3 or p.vst2 or p.clap or (f"app:{p.app}" if p.app else None), "category": plugin.category if plugin else None,
             "preset": (want.preset_label if want else None) or p.preset,
             "installed": plugin is not None,
             "state": st.get("state") or ("Inactive" if not is_active else "Waiting"),

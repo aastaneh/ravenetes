@@ -71,13 +71,14 @@ class PluginWorld:
     plugins: dict[str, Plugin] = field(default_factory=dict)
     presets: dict[str, Preset] = field(default_factory=dict)  # by preset URI
     errors: list[str] = field(default_factory=list)
-    # VST3 plugins are probed on first use (r7s.vst3), not scanned up front.
+    # VST3 and VST2 plugins are probed on first use (r7s.vst3), not scanned up front.
     vst3_paths: list[str] | None = None  # None: $VST3_PATH or the defaults
+    vst2_paths: list[str] | None = None  # None: $VST_PATH or the defaults
     vst3_cache: Path | None | bool = True
     vst3_probe: Callable[[Path], dict] | None = None  # tests: a fake probe
     on_miss: Callable[[Path], None] | None = None
-    vst3: dict[str, Plugin] = field(default_factory=dict)  # by bundle path
-    _vst3_refs: dict[str, tuple[Plugin | None, str | None]] = field(default_factory=dict)
+    vst3: dict[str, Plugin] = field(default_factory=dict)  # VST3s and VST2s, by path
+    _vst3_refs: dict[tuple[str, str], tuple[Plugin | None, str | None]] = field(default_factory=dict)
 
     @classmethod
     def load(
@@ -112,17 +113,20 @@ class PluginWorld:
         return world
 
     def get(self, uri: str) -> Plugin | None:
-        """An LV2 plugin by URI, or a VST3 already found by find_vst3."""
+        """An LV2 plugin by URI, or a VST3/VST2 already found by find_vst."""
         return self.plugins.get(uri) or self.vst3.get(uri)
 
     def find_vst3(self, ref: str) -> tuple[Plugin | None, str | None]:
-        """A rig's `vst3:` value -> (plugin, None) or (None, why). Probes the
-        plugin with Carla the first time (then it's cached on disk)."""
-        if ref in self._vst3_refs:
-            return self._vst3_refs[ref]
+        return self.find_vst(ref, "vst3")
+
+    def find_vst(self, ref: str, fmt: str) -> tuple[Plugin | None, str | None]:
+        """A rig's `vst3:`/`vst2:` value -> (plugin, None) or (None, why).
+        Probes the plugin with Carla the first time (then it's cached on disk)."""
+        if (fmt, ref) in self._vst3_refs:
+            return self._vst3_refs[(fmt, ref)]
         from .. import vst3  # noqa: PLC0415
 
-        bundle, why = vst3.find(ref, self.vst3_paths)
+        bundle, why = vst3.find(ref, self.vst3_paths if fmt == "vst3" else self.vst2_paths, fmt)
         result: tuple[Plugin | None, str | None] = (None, why)
         if bundle is not None:
             if str(bundle) in self.vst3:
@@ -134,12 +138,12 @@ class PluginWorld:
                 elif cache is False:
                     cache = Path(tempfile.mkdtemp(prefix="r7s-vst3-"))
                 try:
-                    plugin = vst3.load(bundle, cache, self.on_miss, self.vst3_probe)
+                    plugin = vst3.load(bundle, cache, self.on_miss, self.vst3_probe, fmt)
                     self.vst3[plugin.uri] = plugin
                     result = (plugin, None)
                 except vst3.Vst3Error as e:
                     result = (None, str(e))
-        self._vst3_refs[ref] = result
+        self._vst3_refs[(fmt, ref)] = result
         return result
 
     def all(self, category: str | None = None) -> list[Plugin]:

@@ -18,6 +18,11 @@ as a plugin:
   `driver: carla` PluginHost. Prefer a Linux build over a Windows one;
   Windows plugins are experimental too, but they're still better than an
   App (parameters, CC mappings, windows).
+- **VST2:** `r7sctl plugins list --vst2` lists Linux `.so` VST2s and
+  Windows `.dll` ones under Wine (64- and 32-bit). Use one with
+  `vst2: NAME` (the file name without `.so`/`.dll`) on a `driver: carla`
+  PluginHost. Prefer LV2, then VST3, then VST2 when the same plugin comes in
+  several formats; VST2s take no `preset:` yet.
 
 If a plugin exists, write the rig with it, and tell the user you chose the
 plugin over the standalone program, and why. Write an App only when there's

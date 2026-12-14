@@ -8,9 +8,10 @@ under a Python other than r7sd's.
 Protocol: one JSON object per line.
 
 r7sd -> helper:
-    {"op": "add", "id", "client", "uri", "format": "lv2" | "vst3",
+    {"op": "add", "id", "client", "uri", "format": "lv2" | "vst3" | "vst2",
+     "platform": "native" | "win64" | "win32",
      "params": {symbol: value}, "program": label | null, "window": bool}  -> reply
-    (for vst3, "uri" is the bundle's path, and "state" may name a .vstpreset
+    (for vst3/vst2, "uri" is the plugin's path; for vst3, "state" may name a .vstpreset
      whose state is loaded before "params" are set)
     {"op": "getState", "id"}                                   -> reply {"chunk"}: Carla's state, base64
     {"op": "set", "id", "symbol", "value"}                     (no reply)
@@ -28,12 +29,13 @@ Every Carla call happens on the main thread, which also runs engine_idle():
 window events and callbacks depend on it. A reader thread only queues stdin.
 Carla's own C-level prints go to stderr; stdout carries only the protocol.
 
-`--probe PATH [PLATFORM]` instead prints one VST3 plugin's metadata as JSON
-and exits, using Carla's Dummy engine so it works without JACK (r7s.vst3
-caches it). PLATFORM is "native" (default), "win64" or "win32": Windows
-plugins load through Carla's Wine bridge, in both modes.
-VST3 parameters have no symbols; both modes make them from the parameter
-names with `param_symbols`, so r7sd and the helper agree on them.
+`--probe PATH [PLATFORM [FORMAT]]` instead prints one VST3 or VST2 plugin's
+metadata as JSON and exits, using Carla's Dummy engine so it works without
+JACK (r7s.vst3 caches it). PLATFORM is "native" (default), "win64" or
+"win32": Windows plugins load through Carla's Wine bridge, in both modes.
+FORMAT is "vst3" (default) or "vst2".
+VST3 and VST2 parameters have no symbols; both modes make them from the
+parameter names with `param_symbols`, so r7sd and the helper agree on them.
 """
 
 from __future__ import annotations
@@ -123,16 +125,84 @@ def _binary_type(cb, platform: str | None) -> int:
     return {"win64": cb.BINARY_WIN64, "win32": cb.BINARY_WIN32}.get(platform or "native", cb.BINARY_NATIVE)
 
 
+BRIDGES = {"win64": ("carla-bridge-win64.exe", "jackbridge-wine64.dll", "carla-bridge-wine64"),
+           "win32": ("carla-bridge-win32.exe", "jackbridge-wine32.dll", "carla-bridge-win32 carla-bridge-wine32")}
+WINE32_LOADER = os.environ.get("R7S_WINE32", "/usr/lib/i386-linux-gnu/wine/wine")
+WINE64_DIR = "/usr/lib/x86_64-linux-gnu/wine"
+WINE32_LAUNCHER = """#!/bin/sh
+# Written by r7s's Carla helper: how Carla starts 32-bit Windows plugin
+# bridges. Ubuntu's `wine` runs 32-bit programs inside a 64-bit process
+# (WoW64), where Carla's 32-bit jackbridge can't load; Wine's classic 32-bit
+# loader can. It has to share the prefix's 64-bit wineserver and desktop
+# process (explorer.exe), so this starts them first when they aren't running.
+"{w64}/wineserver" -p 30 2>/dev/null
+if ! "{w64}/wine" tasklist.exe 2>/dev/null | grep -qi '^explorer.exe'; then
+    setsid "{w64}/wine" explorer.exe /desktop >/dev/null 2>&1 &
+    sleep 1
+fi
+exec "{w32}" "$@"
+"""
+# Carla runs 64-bit bridges with the `wine64` next to `wine`. Wine's loader
+# finds its files from the path it was started by, so this can't be a link.
+WINE64_LAUNCHER = """#!/bin/sh
+exec "{w64}/wine" "$@"
+"""
+
+
+def bridge_missing(platform: str | None) -> str | None:
+    """Why Carla can't run a plugin of this platform, or None."""
+    files = BRIDGES.get(platform or "native")
+    if files is None:
+        return None
+    missing = [f for f in files[:2] if not os.path.exists(os.path.join(LIB_DIR, f))]
+    if not missing:
+        return None
+    return (f"Carla's {platform} Windows bridge isn't installed ({', '.join(missing)} missing from {LIB_DIR}): "
+            f"sudo apt install {files[2]}; see r7sctl system-check")
+
+
+def wine_launcher() -> str:
+    """The `wine` Carla should run: on systems with Wine's classic 32-bit
+    loader, a launcher (written to a runtime folder, with a `wine64` script
+    next to it that Carla uses for 64-bit bridges) that runs 32-bit bridges
+    with that loader; else plain `wine`. $R7S_WINE overrides it."""
+    if os.environ.get("R7S_WINE"):
+        return os.environ["R7S_WINE"]
+    w64 = os.path.join(WINE64_DIR, "wine")
+    if not (os.access(WINE32_LOADER, os.X_OK) and os.access(w64, os.X_OK)):
+        return "wine"
+    base = os.environ.get("XDG_RUNTIME_DIR") or f"/tmp/r7s-{os.getuid()}"
+    d = os.path.join(base, "r7s-wine")
+    try:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        for name, text in (("wine64", WINE64_LAUNCHER), ("wine", WINE32_LAUNCHER)):
+            path = os.path.join(d, name)
+            tmp = f"{path}.{os.getpid()}"
+            with open(tmp, "w") as f:
+                f.write(text.format(w64=WINE64_DIR, w32=WINE32_LOADER))
+            os.chmod(tmp, 0o755)
+            os.replace(tmp, path)
+    except OSError as e:
+        print(f"[r7s] can't write the 32-bit Wine launcher in {d}: {e}", file=sys.stderr)
+        return "wine"
+    return path
+
+
 def _wine_options(cb, host) -> None:
-    """How Carla runs Windows plugins: the `wine` on PATH (or $R7S_WINE),
-    the prefix that holds the plugin's file, else $WINEPREFIX or ~/.wine."""
-    host.set_engine_option(cb.ENGINE_OPTION_WINE_EXECUTABLE, 0, os.environ.get("R7S_WINE", "wine"))
+    """How Carla runs Windows plugins: `wine_launcher()`, the prefix that
+    holds the plugin's file, else $WINEPREFIX or ~/.wine."""
+    host.set_engine_option(cb.ENGINE_OPTION_WINE_EXECUTABLE, 0, wine_launcher())
     host.set_engine_option(cb.ENGINE_OPTION_WINE_AUTO_PREFIX, 1, "")
     host.set_engine_option(cb.ENGINE_OPTION_WINE_FALLBACK_PREFIX, 0,
                            os.environ.get("WINEPREFIX") or os.path.expanduser("~/.wine"))
 
 
+def _plugin_type(cb, fmt: str | None) -> int:
+    return cb.PLUGIN_VST2 if fmt == "vst2" else cb.PLUGIN_VST3
+
+
 def _vst3_symbols(host, cb, pid: int) -> dict[str, int]:
+    """Symbols for a VST3's or VST2's parameters, made from their names."""
     idx = _input_params(host, cb, pid)
     names = [host.get_parameter_info(pid, i)["name"] for i in idx]
     return dict(zip(param_symbols(names), idx))
@@ -180,8 +250,12 @@ def vst3_class_id(bundle: str) -> str | None:
     return found
 
 
-def probe(path: str, platform: str = "native") -> int:
-    class_id = vst3_class_id(path) if platform == "native" else None  # a Windows DLL can't be loaded here
+def probe(path: str, platform: str = "native", fmt: str = "vst3") -> int:
+    # The class ID is only a VST3's, and a Windows DLL can't be loaded here.
+    class_id = vst3_class_id(path) if platform == "native" and fmt == "vst3" else None
+    if (why := bridge_missing(platform)) is not None:
+        send({"error": why})
+        return 1
     cb, host = _load_carla()
     if cb is None:
         send({"error": host})
@@ -193,7 +267,7 @@ def probe(path: str, platform: str = "native") -> int:
         send({"error": f"Carla's engine didn't start: {host.get_last_error()}"})
         return 1
     try:
-        if not host.add_plugin(_binary_type(cb, platform), cb.PLUGIN_VST3, path, "probe", "", 0, None, 0):
+        if not host.add_plugin(_binary_type(cb, platform), _plugin_type(cb, fmt), path, "probe", "", 0, None, 0):
             send({"error": host.get_last_error() or f"Carla can't load {path}"})
             return 1
         info = host.get_plugin_info(0)
@@ -274,9 +348,12 @@ def main() -> int:
         rid, client = c["id"], c["client"]
         if rid in order:
             return {"reply": "error", "message": f"{rid} is already loaded"}
-        vst3 = c.get("format") == "vst3"
+        vst3 = c.get("format") in ("vst3", "vst2")  # parameters by name
+        if (why := bridge_missing(c.get("platform"))) is not None:
+            return {"reply": "error", "message": why}
         if vst3:
-            ok = host.add_plugin(_binary_type(cb, c.get("platform")), cb.PLUGIN_VST3, c["uri"], client, "", 0, None, 0)
+            ok = host.add_plugin(_binary_type(cb, c.get("platform")), _plugin_type(cb, c.get("format")), c["uri"],
+                                 client, "", 0, None, 0)
         else:
             ok = host.add_plugin(cb.BINARY_NATIVE, cb.PLUGIN_LV2, "", client, c["uri"], 0, None, 0)
         if not ok:
@@ -296,7 +373,7 @@ def main() -> int:
                 sym = host.get_parameter_info(pid, i)["symbol"]
                 if sym:
                     params[rid][sym] = i
-        if vst3 and c.get("state"):
+        if c.get("format") == "vst3" and c.get("state"):
             from ..vstpreset import PresetError, read, to_carla  # noqa: PLC0415
 
             try:
@@ -385,6 +462,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) in (3, 4) and sys.argv[1] == "--probe":
-        sys.exit(probe(sys.argv[2], sys.argv[3] if len(sys.argv) == 4 else "native"))
+    if 3 <= len(sys.argv) <= 5 and sys.argv[1] == "--probe":
+        sys.exit(probe(*sys.argv[2:]))
     sys.exit(main())

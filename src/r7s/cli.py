@@ -123,21 +123,24 @@ def plugins() -> None:
 @click.option("--category", help="Only plugins of this LV2 class, e.g. Reverb.")
 @click.option("--vst3", "vst3_only", is_flag=True,
               help="List VST3 bundles instead (inspect one with `plugins inspect vst3:NAME`).")
+@click.option("--vst2", "vst2_only", is_flag=True,
+              help="List VST2 plugins instead (inspect one with `plugins inspect 'vst2:NAME'`).")
 @click.option("-o", "--output", type=OUTPUT_LIST, default="table", show_default=True)
 @_plugin_path_option
-def plugins_list(category, vst3_only, output, plugin_paths, no_cache) -> None:
+def plugins_list(category, vst3_only, vst2_only, output, plugin_paths, no_cache) -> None:
     """List installed plugins."""
-    if vst3_only:
+    if vst3_only or vst2_only:
         from . import vst3  # noqa: PLC0415
 
-        rows = [{"name": b.name.removesuffix(".vst3"), "platform": vst3.platform_of(b), "path": str(b)}
-                for b in vst3.installed()]
+        fmt = "vst3" if vst3_only else "vst2"
+        rows = [{"name": vst3.name_of(b, fmt), "platform": vst3.platform_of(b), "path": str(b)}
+                for b in vst3.installed(fmt=fmt)]
         if output == "json":
             click.echo(json.dumps(rows, indent=2))
         elif output == "yaml":
             click.echo(yaml.safe_dump(rows, sort_keys=False), nl=False)
         elif not rows:
-            click.echo("No VST3 plugins in " + ", ".join(vst3.default_paths()))
+            click.echo(f"No {fmt.upper()} plugins in " + ", ".join(vst3.default_paths(fmt)))
         else:
             click.echo(_table([[r["name"], "linux" if r["platform"] == "native" else r["platform"] + " (wine)",
                                 r["path"]] for r in rows], ["NAME", "PLATFORM", "PATH"]))
@@ -179,6 +182,12 @@ def plugins_search(query, category, output, plugin_paths, no_cache) -> None:
 
 
 def _lookup(world: PluginWorld, uri: str) -> Plugin:
+    if uri.startswith("vst2:"):
+        plugin, why = world.find_vst(uri.removeprefix("vst2:"), "vst2")
+        if plugin is None:
+            _err(why)
+            sys.exit(1)
+        return plugin
     if uri.startswith("vst3:") or uri.removesuffix("/").endswith(".vst3"):
         plugin, why = world.find_vst3(uri.removeprefix("vst3:"))
         if plugin is None:
@@ -222,15 +231,15 @@ def plugins_inspect(uri, output, plugin_paths, no_cache) -> None:
         click.echo(yaml.safe_dump(plugin.to_dict(), sort_keys=False), nl=False)
         return
     click.echo(f"Name:      {plugin.name}")
-    if plugin.format == "vst3":
-        click.echo("Format:    VST3 (runs on a driver: carla host; parameter values are 0..1)")
+    if plugin.format in ("vst3", "vst2"):
+        click.echo(f"Format:    {plugin.format.upper()} (runs on a driver: carla host; parameter values are 0..1)")
         if plugin.platform != "native":
             click.echo(f"Platform:  Windows ({plugin.platform}), through Carla's Wine bridge (experimental)")
         click.echo(f"Path:      {plugin.uri}")
     else:
         click.echo(f"URI:       {plugin.uri}")
     click.echo(f"Category:  {', '.join(plugin.classes) or '-'}")
-    if plugin.format != "vst3":
+    if plugin.format == "lv2":
         click.echo(f"Bundle:    {plugin.bundle}")
     click.echo(f"Native UI: {', '.join(plugin.ui_types) or 'none'}")
     if vst3_presets:
@@ -241,6 +250,8 @@ def plugins_inspect(uri, output, plugin_paths, no_cache) -> None:
         click.echo("\nPresets:   none (saving presets of Windows plugins isn't supported yet; .vstpreset files load)")
     elif plugin.format == "vst3":
         click.echo("\nPresets:   none yet (save one with `r7sctl preset save <plugin-id> <name>`)")
+    elif plugin.format == "vst2":
+        click.echo("\nPresets:   not supported for VST2 yet")
     if presets:
         click.echo("\nPresets (use as  preset: <label or URI>):")
         for p in presets:
