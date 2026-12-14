@@ -78,6 +78,7 @@ class Plugin:
     format: str = "lv2"  # "lv2" | "vst3" (r7s.vst3 builds those from a Carla probe)
     maker: str | None = None  # VST3: the vendor, which names its preset folder
     class_id: str | None = None  # VST3: the processor's class ID, which .vstpreset files carry
+    platform: str = "native"  # VST3: "native", or "win64"/"win32" (run through Carla's Wine bridge)
     classes: list[str] = field(default_factory=list)
     ui_types: list[str] = field(default_factory=list)
     ports: list[Port] = field(default_factory=list)
@@ -124,6 +125,7 @@ class Plugin:
             format=d.get("format", "lv2"),
             maker=d.get("maker"),
             class_id=d.get("class_id"),
+            platform=d.get("platform", "native"),
             classes=list(d.get("classes", [])),
             ui_types=list(d.get("ui_types", [])),
             ports=ports,

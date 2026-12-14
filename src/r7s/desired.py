@@ -220,7 +220,8 @@ def compute_desired(
         if hspec.driver == "carla":
             spec = InstanceSpec(id=p.id, uri=plugin.uri, host=host, bundle=p.bundle,
                                 preset_label=preset.label if preset else None, format=plugin.format,
-                                preset_path=str(vst3_preset) if vst3_preset else None)
+                                preset_path=str(vst3_preset) if vst3_preset else None,
+                                platform=plugin.platform)
         else:
             spec = InstanceSpec(
                 id=p.id, uri=p.lv2, host=host, bundle=p.bundle,

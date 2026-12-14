@@ -29,6 +29,7 @@ class InstanceSpec:
     # Hosts that load presets by name (Carla lists LV2 presets as programs).
     preset_label: str | None = None
     format: str = "lv2"  # "lv2" | "vst3" | "app"
+    platform: str = "native"  # VST3 on Carla: "win64"/"win32" run through Carla's Wine bridge
     # Apps (format "app"): the program, as written in the App (templates unexpanded).
     command: tuple[str, ...] = ()
     env: tuple[tuple[str, str], ...] = ()

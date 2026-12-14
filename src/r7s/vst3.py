@@ -21,6 +21,7 @@ import hashlib
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 from collections.abc import Callable
@@ -30,7 +31,7 @@ from .lv2.model import Plugin, Port
 
 log = logging.getLogger(__name__)
 
-PROBE_VERSION = 2  # bump when the probe's output or the conversion changes
+PROBE_VERSION = 3  # 3: platform (Windows plugins); bump when the probe's output or the conversion changes
 PROBE_TIMEOUT = 60.0
 # Carla's PluginCategory values (carla_backend.py), for `plugins inspect`.
 CATEGORIES = {1: "Synth", 2: "Delay", 3: "EQ", 4: "Filter", 5: "Distortion", 6: "Dynamics",
@@ -41,10 +42,49 @@ class Vst3Error(Exception):
     pass
 
 
+def wine_vst3_dir() -> str:
+    """The Wine prefix's VST3 folder, where Windows installers put plugins."""
+    prefix = os.environ.get("WINEPREFIX") or "~/.wine"
+    return os.path.join(prefix, "drive_c", "Program Files", "Common Files", "VST3")
+
+
 def default_paths() -> list[str]:
+    """$VST3_PATH, else the Linux folders, then the Wine prefix's (Linux
+    plugins win by name)."""
     if (env := os.environ.get("VST3_PATH")):
         return [p for p in env.split(":") if p]
-    return ["~/.vst3", "/usr/local/lib/vst3", "/usr/lib/vst3"]
+    return ["~/.vst3", "/usr/local/lib/vst3", "/usr/lib/vst3", wine_vst3_dir()]
+
+
+PE_MACHINES = {0x8664: "win64", 0x014C: "win32"}
+
+
+def _pe_platform(path: Path) -> str | None:
+    """"win64"/"win32" for a Windows DLL (PE header), else None."""
+    try:
+        with path.open("rb") as f:
+            head = f.read(64)
+            if len(head) < 64 or head[:2] != b"MZ":
+                return None
+            f.seek(int.from_bytes(head[0x3C:0x40], "little"))
+            pe = f.read(6)
+    except OSError:
+        return None
+    if pe[:4] != b"PE\0\0":
+        return None
+    return PE_MACHINES.get(int.from_bytes(pe[4:6], "little"), "windows (unsupported CPU)")
+
+
+def platform_of(bundle: Path) -> str:
+    """"native", "win64" or "win32", from the plugin's binary: a single-file
+    .vst3 (the old Windows layout), or a bundle's Contents/<arch>-win/."""
+    if bundle.is_file():
+        return _pe_platform(bundle) or "native"
+    for arch in ("x86_64-win", "x86-win"):
+        for f in sorted((bundle / "Contents" / arch).glob("*.vst3")):
+            if (kind := _pe_platform(f)) is not None:
+                return kind
+    return "native"
 
 
 def is_path(ref: str) -> bool:
@@ -116,12 +156,17 @@ def cache_dir() -> Path:
 
 
 def run_probe(bundle: Path) -> dict:
-    """Probe one bundle with the Carla helper. Tests replace this."""
+    """Probe one bundle with the Carla helper (through Carla's Wine bridge
+    for a Windows plugin). Tests replace this."""
+    kind = platform_of(bundle)
+    if kind != "native" and shutil.which(os.environ.get("R7S_WINE", "wine")) is None:
+        raise Vst3Error(f"{bundle.name} is a Windows plugin, and Wine isn't installed "
+                        "(sudo apt install wine wine64 wine32:i386; see r7sctl system-check)")
     env = dict(os.environ)
     src = str(Path(__file__).resolve().parent.parent)
     env["PYTHONPATH"] = src + (f":{env['PYTHONPATH']}" if env.get("PYTHONPATH") else "")
     try:
-        proc = subprocess.run([sys.executable, "-m", "r7s.backend.carla_host", "--probe", str(bundle)],
+        proc = subprocess.run([sys.executable, "-m", "r7s.backend.carla_host", "--probe", str(bundle), kind],
                               capture_output=True, text=True, timeout=PROBE_TIMEOUT, env=env, check=False)
     except subprocess.TimeoutExpired as e:
         raise Vst3Error(f"probing {bundle} took over {PROBE_TIMEOUT:g}s") from e
@@ -163,6 +208,7 @@ def to_plugin(bundle: Path, d: dict) -> Plugin:
     category = CATEGORIES.get(d.get("category") or 0)
     return Plugin(uri=str(bundle), name=d["name"], bundle=str(bundle), format="vst3",
                   maker=d.get("maker") or None, class_id=d.get("classId"),
+                  platform=d.get("platform", "native"),
                   classes=[category] if category else [], ui_types=["vst3"] if d.get("hasWindow") else [],
                   ports=ports)
 
@@ -170,6 +216,9 @@ def to_plugin(bundle: Path, d: dict) -> Plugin:
 def load(bundle: Path, cache: Path | None = None, on_miss: Callable[[Path], None] | None = None,
          probe: Callable[[Path], dict] | None = None) -> Plugin:
     """The plugin in a bundle, from the cache or a fresh probe."""
+    kind = platform_of(bundle)
+    if kind not in ("native", "win64"):
+        raise Vst3Error(f"{bundle.name} is a {kind} Windows plugin; r7s runs 64-bit Windows plugins only, for now")
     cache = cache if cache is not None else cache_dir()
     key = hashlib.sha1(str(bundle).encode()).hexdigest()[:16]
     entry = cache / f"{key}.json"

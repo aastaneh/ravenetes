@@ -226,6 +226,10 @@ class Api:
         if code != 200:
             return code, st
         if not st.get("classId"):
+            if st.get("platform", "native") != "native":
+                return 409, {"error": f"{st['name']} is a Windows plugin: saving its presets isn't supported yet "
+                                      "(a .vstpreset needs the plugin's class ID, and r7s can't read it from a "
+                                      "Windows plugin). Loading .vstpreset files works."}
             return 409, {"error": f"r7s couldn't read {st['name']}'s class ID, which a .vstpreset needs"}
         try:
             if path:

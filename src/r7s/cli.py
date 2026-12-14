@@ -130,7 +130,8 @@ def plugins_list(category, vst3_only, output, plugin_paths, no_cache) -> None:
     if vst3_only:
         from . import vst3  # noqa: PLC0415
 
-        rows = [{"name": b.name.removesuffix(".vst3"), "path": str(b)} for b in vst3.installed()]
+        rows = [{"name": b.name.removesuffix(".vst3"), "platform": vst3.platform_of(b), "path": str(b)}
+                for b in vst3.installed()]
         if output == "json":
             click.echo(json.dumps(rows, indent=2))
         elif output == "yaml":
@@ -138,7 +139,8 @@ def plugins_list(category, vst3_only, output, plugin_paths, no_cache) -> None:
         elif not rows:
             click.echo("No VST3 plugins in " + ", ".join(vst3.default_paths()))
         else:
-            click.echo(_table([[r["name"], r["path"]] for r in rows], ["NAME", "PATH"]))
+            click.echo(_table([[r["name"], "linux" if r["platform"] == "native" else r["platform"] + " (wine)",
+                                r["path"]] for r in rows], ["NAME", "PLATFORM", "PATH"]))
         return
     world = _world(plugin_paths, no_cache)
     found = world.all(category)
@@ -222,6 +224,8 @@ def plugins_inspect(uri, output, plugin_paths, no_cache) -> None:
     click.echo(f"Name:      {plugin.name}")
     if plugin.format == "vst3":
         click.echo("Format:    VST3 (runs on a driver: carla host; parameter values are 0..1)")
+        if plugin.platform != "native":
+            click.echo(f"Platform:  Windows ({plugin.platform}), through Carla's Wine bridge (experimental)")
         click.echo(f"Path:      {plugin.uri}")
     else:
         click.echo(f"URI:       {plugin.uri}")
@@ -233,6 +237,8 @@ def plugins_inspect(uri, output, plugin_paths, no_cache) -> None:
         click.echo("\nPresets (use as  preset: <name>):")
         for k, v in vst3_presets.items():
             click.echo(f"  {k}  {v}")
+    elif plugin.format == "vst3" and plugin.platform != "native":
+        click.echo("\nPresets:   none (saving presets of Windows plugins isn't supported yet; .vstpreset files load)")
     elif plugin.format == "vst3":
         click.echo("\nPresets:   none yet (save one with `r7sctl preset save <plugin-id> <name>`)")
     if presets:

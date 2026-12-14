@@ -12,9 +12,12 @@ as a plugin:
 
 - **LV2:** `r7sctl plugins search NAME` (e.g. `r7sctl plugins search helm`
   finds `http://tytel.org/helm`). Use it with `lv2: <URI>`.
-- **VST3:** look for `NAME.vst3` in `~/.vst3`, `/usr/lib/vst3` and
-  `/usr/local/lib/vst3`. Use it with `vst3: <path>` on a `driver: carla`
-  PluginHost.
+- **VST3:** `r7sctl plugins list --vst3` lists Linux VST3s and Windows
+  ones installed under Wine (`~/.wine/drive_c/Program Files/Common
+  Files/VST3`; PLATFORM `win64 (wine)`). Use one with `vst3: NAME` on a
+  `driver: carla` PluginHost. Prefer a Linux build over a Windows one;
+  Windows plugins are experimental too, but they're still better than an
+  App (parameters, CC mappings, windows).
 
 If a plugin exists, write the rig with it, and tell the user you chose the
 plugin over the standalone program, and why. Write an App only when there's

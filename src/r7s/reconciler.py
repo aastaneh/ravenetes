@@ -592,7 +592,7 @@ class Reconciler:
         except (BackendError, KeyError) as e:
             return 500, {"error": f"{m.spec.id}: can't get its state: {e}"}
         return 200, {"plugin": m.spec.id, "chunk": chunk, "name": plugin.name, "maker": plugin.maker,
-                     "classId": plugin.class_id}
+                     "classId": plugin.class_id, "platform": plugin.platform}
 
     def _window_request(self, req: WindowRequest, desired: Desired | None) -> tuple[int, dict]:
         if desired is None:

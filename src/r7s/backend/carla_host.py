@@ -28,8 +28,10 @@ Every Carla call happens on the main thread, which also runs engine_idle():
 window events and callbacks depend on it. A reader thread only queues stdin.
 Carla's own C-level prints go to stderr; stdout carries only the protocol.
 
-`--probe PATH` instead prints one VST3 plugin's metadata as JSON and exits,
-using Carla's Dummy engine so it works without JACK (r7s.vst3 caches it).
+`--probe PATH [PLATFORM]` instead prints one VST3 plugin's metadata as JSON
+and exits, using Carla's Dummy engine so it works without JACK (r7s.vst3
+caches it). PLATFORM is "native" (default), "win64" or "win32": Windows
+plugins load through Carla's Wine bridge, in both modes.
 VST3 parameters have no symbols; both modes make them from the parameter
 names with `param_symbols`, so r7sd and the helper agree on them.
 """
@@ -116,6 +118,20 @@ def _input_params(host, cb, pid: int) -> list[int]:
     return out
 
 
+def _binary_type(cb, platform: str | None) -> int:
+    """Carla's binary type: Windows plugins run in its Wine bridge."""
+    return {"win64": cb.BINARY_WIN64, "win32": cb.BINARY_WIN32}.get(platform or "native", cb.BINARY_NATIVE)
+
+
+def _wine_options(cb, host) -> None:
+    """How Carla runs Windows plugins: the `wine` on PATH (or $R7S_WINE),
+    the prefix that holds the plugin's file, else $WINEPREFIX or ~/.wine."""
+    host.set_engine_option(cb.ENGINE_OPTION_WINE_EXECUTABLE, 0, os.environ.get("R7S_WINE", "wine"))
+    host.set_engine_option(cb.ENGINE_OPTION_WINE_AUTO_PREFIX, 1, "")
+    host.set_engine_option(cb.ENGINE_OPTION_WINE_FALLBACK_PREFIX, 0,
+                           os.environ.get("WINEPREFIX") or os.path.expanduser("~/.wine"))
+
+
 def _vst3_symbols(host, cb, pid: int) -> dict[str, int]:
     idx = _input_params(host, cb, pid)
     names = [host.get_parameter_info(pid, i)["name"] for i in idx]
@@ -164,19 +180,20 @@ def vst3_class_id(bundle: str) -> str | None:
     return found
 
 
-def probe(path: str) -> int:
-    class_id = vst3_class_id(path)
+def probe(path: str, platform: str = "native") -> int:
+    class_id = vst3_class_id(path) if platform == "native" else None  # a Windows DLL can't be loaded here
     cb, host = _load_carla()
     if cb is None:
         send({"error": host})
         return 1
     host.set_engine_option(cb.ENGINE_OPTION_PROCESS_MODE, cb.ENGINE_PROCESS_MODE_CONTINUOUS_RACK, "")
     host.set_engine_option(cb.ENGINE_OPTION_PATH_BINARIES, 0, LIB_DIR)
+    _wine_options(cb, host)
     if not host.engine_init("Dummy", "r7s-probe"):
         send({"error": f"Carla's engine didn't start: {host.get_last_error()}"})
         return 1
     try:
-        if not host.add_plugin(cb.BINARY_NATIVE, cb.PLUGIN_VST3, path, "probe", "", 0, None, 0):
+        if not host.add_plugin(_binary_type(cb, platform), cb.PLUGIN_VST3, path, "probe", "", 0, None, 0):
             send({"error": host.get_last_error() or f"Carla can't load {path}"})
             return 1
         info = host.get_plugin_info(0)
@@ -193,7 +210,7 @@ def probe(path: str) -> int:
         audio, midi = host.get_audio_port_count_info(0), host.get_midi_port_count_info(0)
         send({
             "name": info["label"] or info["name"], "maker": info["maker"], "category": info["category"],
-            "classId": class_id,
+            "classId": class_id, "platform": platform,
             "hasWindow": bool(info["hints"] & cb.PLUGIN_HAS_CUSTOM_UI),
             "audioIns": audio["ins"], "audioOuts": audio["outs"], "midiIns": midi["ins"], "midiOuts": midi["outs"],
             "params": params,
@@ -222,6 +239,7 @@ def main() -> int:
     host.set_engine_option(cb.ENGINE_OPTION_PROCESS_MODE, cb.ENGINE_PROCESS_MODE_MULTIPLE_CLIENTS, "")
     host.set_engine_option(cb.ENGINE_OPTION_PATH_BINARIES, 0, LIB_DIR)
     host.set_engine_option(cb.ENGINE_OPTION_PATH_RESOURCES, 0, os.path.join(LIB_DIR, "resources"))
+    _wine_options(cb, host)
     if not host.engine_init("JACK", os.environ.get("R7S_CARLA_CLIENT", "r7s-carla")):
         send({"event": "fatal", "message": f"Carla engine didn't start: {host.get_last_error() or 'no JACK?'}"})
         return 1
@@ -258,7 +276,7 @@ def main() -> int:
             return {"reply": "error", "message": f"{rid} is already loaded"}
         vst3 = c.get("format") == "vst3"
         if vst3:
-            ok = host.add_plugin(cb.BINARY_NATIVE, cb.PLUGIN_VST3, c["uri"], client, "", 0, None, 0)
+            ok = host.add_plugin(_binary_type(cb, c.get("platform")), cb.PLUGIN_VST3, c["uri"], client, "", 0, None, 0)
         else:
             ok = host.add_plugin(cb.BINARY_NATIVE, cb.PLUGIN_LV2, "", client, c["uri"], 0, None, 0)
         if not ok:
@@ -367,6 +385,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "--probe":
-        sys.exit(probe(sys.argv[2]))
+    if len(sys.argv) in (3, 4) and sys.argv[1] == "--probe":
+        sys.exit(probe(sys.argv[2], sys.argv[3] if len(sys.argv) == 4 else "native"))
     sys.exit(main())

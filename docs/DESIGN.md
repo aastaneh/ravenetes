@@ -1164,8 +1164,8 @@ r7s asks Carla (`r7s.vst3`):
   `events-in`/`events-out`; r7s uses those as symbols, except MIDI, which is
   `midi_in`/`midi_out` like most LV2 plugins.
 - **Presets.** See VST3 presets below.
-- **Not yet:** values in the plugin's units (Carla's parameter text), and
-  Windows plugins through Carla's Wine bridge.
+- **Not yet:** values in the plugin's units (Carla's parameter text).
+  Windows plugins: see Windows plugins (Wine).
 
 Verified on 2026-12-04 with the distro's ZamVerb.vst3 and Vital.vst3: live
 parameter changes (`master_level` 0.25/0.5/0.75 gave -15/0/+15 dB, ZamVerb's
@@ -1205,6 +1205,69 @@ Verified on 2026-12-04 with Vital: a rig's `volume: 0.3` saved and then
 loaded through `preset:` without `volume` played at the same level
 (-43.7 dB, against -16.8 dB at the default), and a patch picked in Vital's
 browser (THUNK, an 851 KB state) came back after a restart.
+
+## Windows plugins (Wine)
+
+**Status: experimental.** Windows-only plugins (much of the best free
+software is Windows-only) run on Carla hosts through Carla's own Wine
+bridge. It works well for the one plugin tried so far, but every plugin
+exercises Wine differently.
+
+- **How it runs.** Carla starts each Windows plugin in its own
+  `carla-bridge-win64.exe` process under Wine. The bridge talks to the
+  Carla helper over shared memory; the plugin's ports appear under the
+  helper's JACK client exactly like a native plugin's (`<id>:input_1`), and
+  its parameters, MIDI, state and window go through the bridge. Nothing
+  outside the Carla driver needs a Windows case.
+- **Needs:** Wine (64-bit; the 32-bit part runs most installers), Carla's
+  `carla-bridge-win64.exe` (in Ubuntu's `carla` package) and
+  `jackbridge-wine64.dll` (`carla-bridge-wine64`). On Ubuntu 26.04 that
+  package collides with files `carla-lv2` already has; it installs with
+  `dpkg -i --force-overwrite`. `r7sctl system-check` checks all three and
+  says how to fix each.
+- **Naming in rigs.** The same `vst3:` key. Names are looked up in the
+  Linux VST3 paths, then the Wine prefix's VST3 folder
+  (`$WINEPREFIX`, else `~/.wine`, + `drive_c/Program Files/Common
+  Files/VST3`); a Linux plugin of the same name wins. Plugins in other
+  prefixes work as absolute paths.
+- **Detecting a Windows plugin.** From the file, not the folder: a
+  single-file `.vst3`, or a bundle's `Contents/x86_64-win/*.vst3`, that
+  starts with a PE header (`MZ`). Its machine type says win64 or win32.
+  The probe records it on the `Plugin` (`binary: win64`), and the helper
+  passes Carla `BINARY_WIN64` instead of `BINARY_NATIVE`. Probing works the
+  same way: Carla's Dummy engine loads bridged plugins (0.9 s for
+  Supermassive, results cached like any VST3).
+- **Wine prefix.** Carla finds it from the plugin's path (the folder that
+  holds `drive_c`), else `$WINEPREFIX`, else `~/.wine`. The `wine` on PATH
+  is used.
+- **Hosts.** Only `driver: carla` PluginHosts can run them; a Windows
+  plugin on a jalv host is a validation error that says so.
+- **Windows (GUIs).** Shown through the bridge like a native plugin's:
+  `r7sctl window`, the tray and `ui:` work unchanged.
+- **Presets.** Loading a `.vstpreset` works: the class ID check is skipped
+  when the plugin's is unknown. Saving needs the plugin's class ID, which
+  r7s reads from a Linux plugin's factory with ctypes; a Windows `.dll`
+  can't be loaded that way. `r7sctl preset save` explains that for now.
+  Options for later: a tiny Windows helper that asks the factory (built
+  with mingw), or taking the ID from a `.vstpreset` the plugin or another
+  host wrote.
+- **Startup.** The first Windows plugin starts `wineserver`, which can
+  take a few seconds; later ones are quick (0.2 s for Supermassive).
+- **Not in the first version:** VST2 `.dll` plugins (many free Windows
+  plugins are VST2-only; r7s has no VST2 support on Linux either), 32-bit
+  Windows plugins (`carla-bridge-win32`, `jackbridge-wine32`), and
+  yabridge (it isn't packaged for Ubuntu, and its stable release has
+  broken mouse input on Wine 9.22 and later).
+
+Verified on 2026-12-13 with Valhalla Supermassive 6.0.1 (Windows VST3)
+under Ubuntu's Wine 10.0 and Carla 2.5.10, outside r7s: it loaded through
+the bridge (2 in, 2 out, 19 parameters), passed audio (a 0.1 s noise burst
+left a reverb tail of -28.6 dB, then -34.5 dB, at 100 % mix), probed in the
+Dummy engine, and its window took knob drags and preset changes. Then in
+r7s: found by name in the Wine folder and probed (2.5 s), it ran on a shared
+Carla host after native Vital (`Ready` in 2.8 s); `mix` applied live gave a
+dry note with silence after release at 0 and a -29.3 dB tail 0.6-1.6 s after
+release at 1; `r7sctl window open verb` showed its window at Mix 100 %.
 
 ## Decision log (2026-11-15)
 
@@ -1265,6 +1328,7 @@ browser (THUNK, an 851 KB state) came back after a restart.
 | Saving VST3 state | `r7sctl preset save PLUGIN NAME`; r7sd writes the file, the rig is unchanged |
 | Rig parameters with a VST3 preset | Only explicit values are sent; others keep the preset's |
 | Standalone programs (emulators, synth apps) | An `App` kind (command, audio, MIDI), machine-specific like Device; rigs use `app: NAME` |
+| Windows plugins | Carla's own Wine bridge (`BINARY_WIN64`), not yabridge: it's in Ubuntu's Carla, needs only Wine, and its windows take input on Wine 10. Same `vst3:` key, detected from the PE header. Experimental |
 | App status | Experimental: every program met so far needed its own case. `validate` says so on each App; docs and CLAUDE.md steer to an LV2/VST3 plugin when the instrument has one |
 | App audio | ALSA programs get `PIPEWIRE_ALSA` with `node.name = r7s-<id>` and `node.autoconnect = false`, so r7s wires them like plugins |
 | App MIDI | r7sd makes a sequencer port the program subscribes to at startup (`{midi}`), then connects rig MIDI sources into the program's own port with third-party subscriptions |

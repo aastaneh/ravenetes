@@ -223,7 +223,38 @@ def check_carla(socket: str | None) -> list[Check]:
     else:
         out.append(Check("system Qt", "warn", "python3-pyqt5 not importable by /usr/bin/python3",
                          "sudo apt install python3-pyqt5 (needed for the tray)"))
+    out.extend(check_wine(LIBRARY.parent))
     return out
+
+
+WINE_HINT = "sudo apt install wine wine64 wine32:i386"
+JACKBRIDGE_HINT = ("sudo apt install carla-bridge-wine64; on Ubuntu 26.04 it collides with carla-lv2's links, so: "
+                   "sudo dpkg -i --force-overwrite /var/cache/apt/archives/carla-bridge-wine64_*.deb")
+
+
+def check_wine(lib_dir: Path) -> list[Check]:
+    """Windows plugins: Wine, Carla's Windows bridge, and the library that
+    connects it to JACK (only needed if you use Windows plugins)."""
+    from . import vst3  # noqa: PLC0415
+
+    wine = shutil.which(os.environ.get("R7S_WINE", "wine"))
+    win_dir = Path(os.path.expanduser(vst3.wine_vst3_dir()))
+    have = sorted(q.name for q in vst3._bundles(win_dir)) if win_dir.is_dir() else []
+    sev = "warn" if have else "info"
+    why = f" ({len(have)} Windows VST3 plugin(s) in {win_dir})" if have else " (only needed for Windows plugins)"
+    if wine is None:
+        return [Check("wine", sev, "not installed" + why, WINE_HINT)]
+    rc, out = _run([wine, "--version"], 20)
+    out_ = [Check("wine", "ok", (out.strip() if rc == 0 else wine) + why.replace(" (only needed", " (for"))]
+    bridge, jackbridge = lib_dir / "carla-bridge-win64.exe", lib_dir / "jackbridge-wine64.dll"
+    if not bridge.exists():
+        out_.append(Check("carla wine bridge", sev, f"{bridge} is missing", "sudo apt install carla-bridge-win64"))
+    elif not jackbridge.exists():
+        out_.append(Check("carla wine bridge", sev, f"{jackbridge} is missing: Windows plugins can't reach JACK",
+                          JACKBRIDGE_HINT))
+    else:
+        out_.append(Check("carla wine bridge", "ok", f"{bridge.name} and {jackbridge.name}"))
+    return out_
 
 
 def check_plugins() -> Check:

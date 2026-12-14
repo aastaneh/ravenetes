@@ -108,3 +108,75 @@ def test_validation_of_vst3_parameters_and_ports(vst3_dir):
     assert len(msgs) == 4 and sorted(calls) == ["Vital.vst3", "ZamVerb.vst3"]
     missing = CARLA + rig(plugins="- {id: v, vst3: Nope, host: carla}")
     assert any("VST3 plugin 'Nope' not found" in d.message for d in validate_environment(parse(missing), world()))
+
+
+def _pe(path, machine=0x8664):
+    """A minimal Windows DLL header: MZ, e_lfanew -> PE\\0\\0 + machine."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    head = bytearray(64)
+    head[:2] = b"MZ"
+    head[0x3C:0x40] = (64).to_bytes(4, "little")
+    path.write_bytes(bytes(head) + b"PE\0\0" + machine.to_bytes(2, "little") + bytes(32))
+    return path
+
+
+def test_windows_plugins_are_recognised_from_their_binary(tmp_path, vst3_dir):
+    assert vst3.platform_of(vst3_dir / "ZamVerb.vst3") == "native"
+    assert vst3.platform_of(_pe(tmp_path / "Single.vst3")) == "win64"  # the old one-file layout
+    bundle = tmp_path / "Bundle.vst3"
+    _pe(bundle / "Contents" / "x86_64-win" / "Bundle.vst3")
+    assert vst3.platform_of(bundle) == "win64"
+    assert vst3.platform_of(_pe(tmp_path / "Old.vst3", 0x014C)) == "win32"
+    (tmp_path / "Text.vst3").write_text("not a DLL")
+    assert vst3.platform_of(tmp_path / "Text.vst3") == "native"
+
+
+def test_the_wine_prefix_is_searched_after_the_linux_folders(tmp_path, monkeypatch):
+    monkeypatch.delenv("VST3_PATH", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("WINEPREFIX", str(tmp_path / "pfx"))
+    wine = tmp_path / "pfx" / "drive_c" / "Program Files" / "Common Files" / "VST3"
+    sm = _pe(wine / "ValhallaSupermassive.vst3")
+    assert vst3.default_paths()[-1] == str(wine)
+    assert vst3.find("ValhallaSupermassive")[0] == sm
+    (tmp_path / ".vst3" / "ValhallaSupermassive.vst3").mkdir(parents=True)  # a Linux build wins by name
+    assert vst3.find("ValhallaSupermassive")[0] == tmp_path / ".vst3" / "ValhallaSupermassive.vst3"
+
+
+def test_a_windows_plugin_probes_through_wine_and_keeps_its_platform(tmp_path, monkeypatch):
+    sm = _pe(tmp_path / "SM.vst3")
+    seen = []
+    plugin = vst3.load(sm, tmp_path / "cache", probe=lambda b: (seen.append(b), {**VERB, "platform": "win64"})[1])
+    assert plugin.platform == "win64" and seen == [sm]
+    assert vst3.load(sm, tmp_path / "cache", probe=lambda b: pytest.fail("cached")).platform == "win64"
+    with pytest.raises(vst3.Vst3Error, match="win32 Windows plugin; r7s runs 64-bit Windows plugins only"):
+        vst3.load(_pe(tmp_path / "Old.vst3", 0x014C), tmp_path / "cache", probe=lambda b: pytest.fail("probed"))
+    monkeypatch.setattr(vst3.shutil, "which", lambda name: None)
+    with pytest.raises(vst3.Vst3Error, match="Wine isn't installed"):
+        vst3.run_probe(sm)
+
+
+def test_the_platform_reaches_carla(tmp_path, monkeypatch):
+    import os  # noqa: PLC0415
+    import sys  # noqa: PLC0415
+
+    from r7s.backend import carla  # noqa: PLC0415
+    from r7s.backend.base import InstanceSpec  # noqa: PLC0415
+    from r7s.desired import compute_desired  # noqa: PLC0415
+
+    sm = _pe(tmp_path / "SM.vst3")
+    w = world()
+    w.vst3_probe = lambda b: {**VERB, "platform": "win64"}
+    active = "---\napiVersion: r7s/v1\nkind: ActiveRig\nmetadata: {name: current}\nspec: {rig: r}\n"
+    r = parse(CARLA + rig(plugins=f"- {{id: sm, vst3: '{sm}', host: carla}}") + active)
+    spec = compute_desired(r, w, None).plugins["sm"].spec
+    assert spec.platform == "win64" and spec.format == "vst3"
+    sent = []
+    real = carla.Helper.request
+    monkeypatch.setattr(carla.Helper, "request", lambda self, msg, *a, **k: (sent.append(msg), real(self, msg, *a, **k))[1])
+    fake = [sys.executable, str(__import__("pathlib").Path(__file__).with_name("carlafake.py"))]
+    b = carla.CarlaBackend("carla", "shared", ["/lv2"], command=fake, env=dict(os.environ))
+    inst = b.start(InstanceSpec("sm", str(sm), host="carla", format="vst3", platform="win64"), {})
+    assert [m.get("platform") for m in sent if m.get("op") == "add"] == ["win64"]
+    inst.stop()
+    b.close()
