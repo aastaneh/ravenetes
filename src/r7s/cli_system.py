@@ -246,13 +246,27 @@ def _windows_plugins() -> dict[str, int]:
     return counts
 
 
+def _bridge_gap(lib_dir: Path, bits: str) -> tuple[str, str] | None:
+    """What's missing of Carla's Wine bridge for 64- or 32-bit Windows plugins, and the fix; None if nothing."""
+    bridge, jackbridge = lib_dir / f"carla-bridge-win{bits}.exe", lib_dir / f"jackbridge-wine{bits}.dll"
+    if not bridge.exists():
+        return f"{bridge} is missing", f"sudo apt install carla-bridge-win{bits}"
+    if not jackbridge.exists():
+        return (f"{jackbridge} is missing: {bits}-bit Windows plugins can't reach JACK",
+                JACKBRIDGE_HINT if bits == "64" else "sudo apt install carla-bridge-wine32")
+    return None
+
+
 def check_wine(lib_dir: Path) -> list[Check]:
     """Windows plugins: Wine, Carla's Windows bridges (64- and 32-bit), and
     the libraries that connect them to JACK (only needed if you use Windows
     plugins). A missing part is a warning when the Wine prefix holds plugins
     that need it."""
+    from . import vst3  # noqa: PLC0415
     from .backend.carla_host import WINE32_LOADER  # noqa: PLC0415
 
+    if vst3.machine_cpu() != "x86_64":
+        return []  # the Windows lines under the plugin formats say why
     counts = _windows_plugins()
     n64, n32 = counts.get("win64", 0), counts.get("win32", 0)
     sev = "warn" if n64 + n32 else "info"
@@ -263,19 +277,13 @@ def check_wine(lib_dir: Path) -> list[Check]:
         return [Check("wine", sev, "not installed" + why, WINE_HINT)]
     rc, out = _run([wine, "--version"], 20)
     out_ = [Check("wine", "ok", (out.strip() if rc == 0 else wine) + why.replace(" (only needed", " (for"))]
-    for bits, n, hint_exe, hint_lib in (
-            ("64", n64, "sudo apt install carla-bridge-win64", JACKBRIDGE_HINT),
-            ("32", n32, "sudo apt install carla-bridge-win32", "sudo apt install carla-bridge-wine32")):
+    for bits, n in (("64", n64), ("32", n32)):
         name = "carla wine bridge" if bits == "64" else "carla 32-bit wine bridge"
-        s_ = "warn" if n else "info"
-        bridge, jackbridge = lib_dir / f"carla-bridge-win{bits}.exe", lib_dir / f"jackbridge-wine{bits}.dll"
-        if not bridge.exists():
-            out_.append(Check(name, s_, f"{bridge} is missing", hint_exe))
-        elif not jackbridge.exists():
-            out_.append(Check(name, s_, f"{jackbridge} is missing: {bits}-bit Windows plugins can't reach JACK",
-                              hint_lib))
+        gap = _bridge_gap(lib_dir, bits)
+        if gap:
+            out_.append(Check(name, "warn" if n else "info", *gap))
         else:
-            out_.append(Check(name, "ok", f"{bridge.name} and {jackbridge.name}"))
+            out_.append(Check(name, "ok", f"carla-bridge-win{bits}.exe and jackbridge-wine{bits}.dll"))
     if not os.access(WINE32_LOADER, os.X_OK):
         out_.append(Check("wine 32-bit loader", "warn" if n32 else "info",
                           f"{WINE32_LOADER} is missing: 32-bit Windows plugins may not reach JACK",
@@ -283,18 +291,102 @@ def check_wine(lib_dir: Path) -> list[Check]:
     return out_
 
 
-def check_plugins() -> Check:
+@dataclass
+class FormatFacts:
+    """What decides which plugin formats this machine can run (system-check's plugin format lines)."""
+    cpu: str  # as VST3 names it: x86_64, aarch64, armv7l
+    jalv: Check  # the jalv component check: usable when ok
+    carla: bool  # Carla's engine library and Python bindings are installed
+    lv2: int
+    lv2_where: str  # "in 2 of 4 paths (defaults)"
+    vst3: dict[str, int]  # Linux VST3s: "here" (a build for this CPU), "other" (none for it)
+    vst2: dict[str, int]  # Linux VST2s: "here", "other" (another CPU, or 32-bit)
+    wine: bool
+    bridges: dict[str, tuple[str, str] | None]  # "64"/"32": what's missing and the fix, or None
+    wine32_loader: bool
+    windows: dict[str, int]  # Windows plugins in the Wine prefix: "win64", "win32"
+
+
+def _linux_counts(fmt: str, cpu: str) -> dict[str, int]:
+    from . import vst3  # noqa: PLC0415
+
+    out = {"here": 0, "other": 0}
+    for q in vst3.installed(fmt=fmt):
+        if vst3.platform_of(q) in ("win64", "win32"):
+            continue
+        out["here" if cpu in vst3.linux_cpus(q) else "other"] += 1
+    return out
+
+
+def gather_format_facts(jalv: Check) -> FormatFacts:
+    from . import vst3  # noqa: PLC0415
+    from .backend.carla import BINDINGS, LIBRARY  # noqa: PLC0415
+    from .backend.carla_host import WINE32_LOADER  # noqa: PLC0415
     from .config import resolve_plugin_paths  # noqa: PLC0415
     from .lv2.world import PluginWorld  # noqa: PLC0415
 
+    cpu = vst3.machine_cpu()
     paths = resolve_plugin_paths(())
     existing = [p for p in paths.paths if Path(os.path.expanduser(p)).is_dir()]
-    world = PluginWorld.load(paths.paths)
-    n = len(world.plugins)
-    detail = f"{n} LV2 plugins in {len(existing)} of {len(paths.paths)} paths ({paths.origin})"
-    if n == 0:
-        return Check("plugins", "warn", detail, "install LV2 plugins (e.g. apt install lsp-plugins-lv2 zam-plugins)")
-    return Check("plugins", "ok", detail)
+    return FormatFacts(
+        cpu=cpu, jalv=jalv, carla=LIBRARY.is_file() and BINDINGS.is_file(),
+        lv2=len(PluginWorld.load(paths.paths).plugins),
+        lv2_where=f"in {len(existing)} of {len(paths.paths)} paths ({paths.origin})",
+        vst3=_linux_counts("vst3", cpu), vst2=_linux_counts("vst2", cpu),
+        wine=shutil.which(os.environ.get("R7S_WINE", "wine")) is not None,
+        bridges={b: _bridge_gap(LIBRARY.parent, b) for b in ("64", "32")},
+        wine32_loader=os.access(WINE32_LOADER, os.X_OK),
+        windows=_windows_plugins() if cpu == "x86_64" else {})
+
+
+def _cant(name: str, n: int, why: str, hint: str | None) -> Check:
+    """A format this machine can't run: a warning if plugins of it are installed (they won't load)."""
+    return Check(name, "warn" if n else "info", why + (f"; {n} installed won't load" if n else ""), hint)
+
+
+def format_checks(f: FormatFacts) -> list[Check]:
+    """One line per kind of plugin: can this machine run it, and if not, what's missing."""
+    from .backend.carla import INSTALL_HINT  # noqa: PLC0415
+
+    out: list[Check] = []
+    hosts = [h for h, ok in (("jalv", f.jalv.status == "ok"), ("Carla", f.carla)) if ok]
+    if not hosts:
+        out.append(_cant("LV2", f.lv2, f"no host: jalv {f.jalv.detail}, and Carla isn't installed", f.jalv.hint))
+    elif f.lv2 == 0:
+        out.append(Check("LV2", "warn", f"runs on {' and '.join(hosts)}, but no LV2 plugins {f.lv2_where}",
+                         "install LV2 plugins (e.g. apt install lsp-plugins-lv2 zam-plugins)"))
+    else:
+        out.append(Check("LV2", "ok", f"{f.lv2} installed {f.lv2_where}; runs on {' and '.join(hosts)}"))
+
+    for name, c in (("VST3", f.vst3), ("VST2", f.vst2)):
+        other = (f"; {c['other']} more are built only for another CPU" + (" or 32-bit" if name == "VST2" else "")
+                 + f" (not {f.cpu}) and won't load") if c["other"] else ""
+        if not f.carla:
+            out.append(_cant(name, c["here"], "needs Carla, which isn't installed", INSTALL_HINT))
+        elif c["other"]:
+            out.append(Check(name, "warn", f"{c['here']} installed run on Carla{other}",
+                             f"those need a Linux build for {f.cpu}; remove them or ask the vendor"))
+        else:
+            out.append(Check(name, "ok", f"{c['here']} installed, runs on Carla"))
+
+    for bits in ("64", "32"):
+        name, n = f"Windows {bits}-bit", f.windows.get(f"win{bits}", 0)
+        if f.cpu != "x86_64":
+            out.append(Check(name, "info", f"not on {f.cpu}: Carla's Wine bridges run only on x86-64 PCs"))
+        elif not f.carla:
+            out.append(_cant(name, n, "needs Carla, which isn't installed", INSTALL_HINT))
+        elif not f.wine:
+            out.append(_cant(name, n, "needs Wine, which isn't installed", WINE_HINT))
+        elif (gap := f.bridges.get(bits)):
+            out.append(_cant(name, n, gap[0], gap[1]))
+        elif bits == "32" and not f.wine32_loader:
+            out.append(_cant(name, n, "needs Wine's 32-bit loader, which isn't installed",
+                             "sudo apt install wine32:i386"))
+        else:
+            out.append(Check(name, "ok", f"{n} in the Wine prefix; runs on Carla through Wine (experimental)"))
+
+    out.append(Check("CLAP", "info", "no host runs CLAP yet (Carla 2.5.10 has no CLAP support)"))
+    return out
 
 
 def check_midi() -> list[Check]:
@@ -407,13 +499,14 @@ def _register_check(main: click.Group) -> None:
     @click.option("-o", "--output", type=click.Choice(["text", "json"]), default="text", show_default=True)
     @click.option("--socket", envvar="R7S_SOCKET", metavar="PATH")
     def system_check(output, socket):
-        """Check everything r7s needs: PipeWire/JACK, jalv, plugins, MIDI, realtime."""
+        """Check everything r7s needs: PipeWire/JACK, jalv, Carla, which plugin formats can run, MIDI, realtime."""
         checks: list[Check] = []
         checks += check_pipewire()
         checks.append(check_jack())
-        checks.append(check_jalv(None))
+        jalv = check_jalv(None)
+        checks.append(jalv)
         checks += check_carla(socket)
-        checks.append(check_plugins())
+        checks += format_checks(gather_format_facts(jalv))
         checks += check_midi()
         checks += check_realtime()
         checks.append(check_logging(socket))

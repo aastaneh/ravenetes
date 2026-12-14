@@ -947,7 +947,7 @@ One line per check, ✓/!/✗/·, with a fix hint. Exit 1 on any failure.
 | pw-dump | the hardware inventory works |
 | JACK | a real client connects: sample rate, buffer and latency, DSP load |
 | plugin hosts | each PluginHost's driver `problems()`; for jalv: found, ≥ 1.8.2 or the patched build (distro 1.8.0 fails) |
-| plugins | count and paths |
+| plugin formats | which kinds of plugin this machine can run (below) |
 | ALSA sequencer | reachable; ports on cards |
 | sound cards | listed from sysfs |
 | realtime | `RLIMIT_RTPRIO` or rtkit |
@@ -955,6 +955,42 @@ One line per check, ✓/!/✗/·, with a fix hint. Exit 1 on any failure.
 | event log | what the running daemon actually writes to |
 | r7sd | version, active rig and its phase, xrun count |
 | systemd unit | installed and enabled |
+
+#### Plugin formats
+
+The component checks say what's installed; these lines answer the
+question a user actually has: "can I run this kind of plugin here?" One
+line per kind, from the same facts plus the CPU:
+
+| Line | Runnable when | Counts |
+|---|---|---|
+| LV2 | jalv works, or Carla is installed (names the hosts that can run it) | LV2 plugins found |
+| VST3 (Linux) | Carla is installed | bundles with a build for this CPU (`Contents/<cpu>-linux`), and those without one |
+| VST2 (Linux) | Carla is installed | `.so` files for this CPU, and those for another CPU or 32-bit (ELF header) |
+| Windows 64-bit | an x86-64 CPU, Wine, `carla-bridge-win64.exe` and `jackbridge-wine64.dll` | 64-bit `.dll`/`.vst3` in the Wine prefix |
+| Windows 32-bit | the same with the 32-bit bridge files, plus Wine's 32-bit loader | 32-bit ones |
+| CLAP | never yet: Carla 2.5.10 has no CLAP | none |
+
+- **Status.** ✓ when it can run. When it can't: ! if plugins of that kind
+  are installed (they won't load), else · (nothing lost). Never ✗: a
+  missing optional format isn't a broken install; a rig that needs one
+  fails validation and its host check, which say so.
+- **The CPU decides first.** Carla's Wine bridges are x86 Windows programs
+  run by Wine, which on an ARM board like a Raspberry Pi can't run them.
+  There the Windows lines say "not on aarch64" (·, with no install hint;
+  the Wine prefix isn't searched), and
+  the Wine and bridge component checks collapse into that one line instead
+  of suggesting `apt install wine`. Linux plugins built only for another
+  CPU are counted, because they're the usual surprise on a Pi (most
+  commercial Linux VST3s ship `x86_64-linux` only).
+- **The hint is the first missing piece's** (jalv's build, Carla's package,
+  Wine, a bridge package), the same text the component check gives.
+- **JSON:** the same `Check` objects, named `LV2`, `VST3`, `VST2`, `Windows
+  64-bit`, `Windows 32-bit` and `CLAP`, after the component checks.
+- **Built from facts, not from probing plugins:** listing folders and
+  reading file headers only, so it stays fast with hundreds of plugins. A
+  pure function from those facts to lines is what the tests exercise, with
+  an x86-64 laptop and a Pi as cases.
 
 ## Web UI (phase 5)
 

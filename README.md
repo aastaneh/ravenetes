@@ -146,6 +146,23 @@ r7sctl system-check                 # checks everything above; fixes are printed
 `--editable` means the installed tools run this checkout, so `git pull`
 updates them.
 
+Part of `system-check`'s output answers "what can I run here?",
+one line per kind of plugin:
+
+```
+✓ LV2             398 installed in 2 of 4 paths (defaults); runs on jalv and Carla
+✓ VST3            19 installed, runs on Carla
+✓ VST2            34 installed, runs on Carla
+✓ Windows 64-bit  2 in the Wine prefix; runs on Carla through Wine (experimental)
+✓ Windows 32-bit  19 in the Wine prefix; runs on Carla through Wine (experimental)
+· CLAP            no host runs CLAP yet (Carla 2.5.10 has no CLAP support)
+```
+
+A line that isn't ✓ names what's missing and how to install it. On a
+Raspberry Pi or another ARM board, the Windows lines say they can't run
+there (Carla's Wine bridges need an x86-64 PC), and VST3/VST2 plugins built
+only for another CPU are counted, since they won't load.
+
 ### 4. Run the daemon
 
 As a systemd user service, so it starts with your session:

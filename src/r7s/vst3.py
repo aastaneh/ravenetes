@@ -110,6 +110,43 @@ def _elf_platform(path: Path) -> str:
     return "linux32" if head[:4] == b"\x7fELF" and head[4] == 1 else "native"
 
 
+ELF_CPUS = {0x3E: "x86_64", 0xB7: "aarch64", 0x28: "armv7l", 0x03: "i386", 0xF3: "riscv64"}
+CPU_ALIASES = {"amd64": "x86_64", "arm64": "aarch64", "armv6l": "armv7l", "armv8l": "armv7l",
+               "i486": "i386", "i586": "i386", "i686": "i386"}
+
+
+def machine_cpu() -> str:
+    """This machine's CPU, named as VST3 bundles name their Linux folders (`x86_64`, `aarch64`)."""
+    import platform  # noqa: PLC0415
+
+    m = platform.machine().lower()
+    return CPU_ALIASES.get(m, m)
+
+
+def elf_cpu(path: Path) -> str | None:
+    """The CPU a Linux library is built for, from its ELF header; None if it isn't one."""
+    try:
+        with path.open("rb") as f:
+            head = f.read(20)
+    except OSError:
+        return None
+    if len(head) < 20 or head[:4] != b"\x7fELF":
+        return None
+    m = int.from_bytes(head[18:20], "little" if head[5] == 1 else "big")
+    return ELF_CPUS.get(m, f"machine {m:#x}")
+
+
+def linux_cpus(bundle: Path) -> set[str]:
+    """The CPUs a Linux plugin has builds for: a VST2 `.so`'s own, or a VST3
+    bundle's `Contents/<cpu>-linux` folders."""
+    if bundle.is_file():
+        return {c} if (c := elf_cpu(bundle)) else set()
+    try:
+        return {d.name[:-len("-linux")] for d in (bundle / "Contents").iterdir() if d.name.endswith("-linux")}
+    except OSError:
+        return set()
+
+
 def platform_of(bundle: Path) -> str:
     """"native", "win64" or "win32" ("linux32" for a 32-bit Linux VST2),
     from the plugin's binary: a VST2 file, a single-file .vst3 (the old
