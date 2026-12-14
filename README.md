@@ -983,6 +983,20 @@ uvx ruff check src tests
 
 The tests use fakes for jalv, JACK, PipeWire, sysfs and the ALSA sequencer,
 plus small LV2 fixture bundles, so they run anywhere.
+GitHub runs all three on every push and pull request.
+
+**Releasing:** bump `version` in `pyproject.toml`, add a `## X.Y.Z`
+section to `CHANGELOG.md`, commit, then push a tag:
+
+```bash
+git tag v0.2.0 && git push origin v0.2.0
+```
+
+GitHub Actions (`.github/workflows/release.yml`) then checks that the tag,
+the version and the changelog agree, runs the tests, builds the sdist and
+wheel, signs them with build provenance, and publishes the release with the
+changelog section as its notes. A tag with a hyphen (`v0.2.0-rc1`) makes a
+prerelease; a public release is never replaced.
 
 | Path | What's there |
 |---|---|

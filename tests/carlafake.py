@@ -56,9 +56,12 @@ for line in sys.stdin:
         enc = []
         T = ".ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+"
         for b in comp:
-            acc |= b << n; n += 8
+            acc |= b << n
+            n += 8
             while n >= 6:
-                enc.append(T[acc & 63]); acc >>= 6; n -= 6
+                enc.append(T[acc & 63])
+                acc >>= 6
+                n -= 6
         if n:
             enc.append(T[acc & 63])
         xml = f"<VST3PluginState><IComponent>{len(comp)}.{''.join(enc)}</IComponent></VST3PluginState>".encode() + b"\0"

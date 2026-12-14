@@ -20,3 +20,14 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: uv run --python ${{ matrix.python }} pytest -q
+
+  lint-and-web-ui:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uvx ruff check src tests examples
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: node --test tests/js/*.test.mjs

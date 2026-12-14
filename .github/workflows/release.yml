@@ -1,0 +1,91 @@
+# A release, built and published on GitHub when a version tag is pushed:
+#
+#   git tag v0.1.0 && git push origin v0.1.0
+#
+# The tag must match pyproject.toml's version, and CHANGELOG.md must have a
+# "## 0.1.0" section: it becomes the release notes. The packages (sdist and
+# wheel) are built from the tagged source, tested, signed with build
+# provenance (`gh attestation verify FILE --repo aastaneh/ravenetes`), and
+# published with their SHA256SUMS. A tag with a hyphen (v0.2.0-rc1) makes a
+# prerelease. A release that's already public is never replaced.
+name: release
+
+on:
+  push:
+    tags: ['v[0-9]*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: r7s-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write      # the release
+      id-token: write      # signing the provenance
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: The tag, the version and the notes agree
+        run: |
+          set -euo pipefail
+          version=${GITHUB_REF_NAME#v}
+          project=$(python3 -c 'import tomllib; print(tomllib.load(open("pyproject.toml", "rb"))["project"]["version"])')
+          [[ "$version" == "$project" ]] || { echo "tag $GITHUB_REF_NAME, but pyproject.toml says $project"; exit 1; }
+          # the CHANGELOG section for this version, up to the next one
+          awk -v v="$version" '/^## /{on = ($2 == v)} on' CHANGELOG.md | tail -n +2 > "$RUNNER_TEMP/notes.md"
+          [[ -s "$RUNNER_TEMP/notes.md" ]] || { echo "CHANGELOG.md has no '## $version' section"; exit 1; }
+          if gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft > "$RUNNER_TEMP/draft" 2>/dev/null; then
+            [[ "$(cat "$RUNNER_TEMP/draft")" == true ]] || { echo 'Refusing to replace a public release'; exit 1; }
+          fi
+
+      - name: The JACK and ALSA libraries the tests load
+        run: |
+          sudo apt-get update && sudo apt-get install -y libjack-jackd2-0 libasound2-dev
+      - uses: astral-sh/setup-uv@v6
+      - run: uv run pytest -q
+
+      - name: Build
+        run: |
+          set -euo pipefail
+          uv build -o dist
+          (cd dist && sha256sum * > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/r7sctl-*
+
+      - name: Draft the release
+        run: |
+          set -euo pipefail
+          version=${GITHUB_REF_NAME#v}
+          flags=()
+          if [[ "$version" == *-* ]]; then flags=(--prerelease --latest=false); fi
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber   # a draft from an earlier, failed run
+            gh release edit "$GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --draft \
+              --title "r7s $version" --notes-file "$RUNNER_TEMP/notes.md" "${flags[@]}"
+          fi
+
+      - name: Verify the packages, then publish
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/check"
+          gh release download "$GITHUB_REF_NAME" --dir "$RUNNER_TEMP/check"
+          (cd "$RUNNER_TEMP/check" && sha256sum --check SHA256SUMS)
+          for package in "$RUNNER_TEMP"/check/r7sctl-*; do
+            gh attestation verify "$package" --repo "$GITHUB_REPOSITORY" \
+              --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA"
+          done
+          gh release edit "$GITHUB_REF_NAME" --draft=false

@@ -42,5 +42,9 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/r7s"]
 
+[tool.ruff.lint]
+# ruff's long-standing core rules, pinned: newer ruff releases enable more by default
+select = ["E4", "E7", "E9", "F"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
