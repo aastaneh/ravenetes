@@ -1,0 +1,102 @@
+# Acid house: a 909 on MIDI channel 10 (dry), a 303 on channel 1 with a
+# Valhalla Supermassive reverb send, and a second 303 on channel 2 through a
+# distortion. All MIDI comes in on one cable (VirMIDI here, or a sequencer);
+# channel filters split it. CC 74 on channels 1 and 2 moves each 303's filter.
+#
+#   sudo modprobe snd-virmidi              # a virtual MIDI cable, if you don't have one
+#   r7sctl validate --live -f examples/acid-house/rig.yaml
+#   r7sctl apply -f examples/acid-house/rig.yaml --wait
+#   pw-jack uv run python examples/acid-house/play.py [out.wav]   # 8 bars; records the mix
+#
+# Needs: dpf-plugins-lv2 (Nekobi), mda-lv2 (Overdrive), x42-plugins (MIDI
+# channel filter), Carla, and two free Windows plugins through Wine (see
+# README, "Windows plugins"): DR-910 by Massimo Bosco (a 909-style drum
+# synth, 32-bit VST2) and Valhalla Supermassive (VST3).
+apiVersion: r7s/v1
+kind: Device
+metadata: {name: speakers}
+spec:
+  pci: "8086:51c8"                  # laptop sound card, from `r7sctl audio ports -o yaml`
+  playback: Speaker
+---
+apiVersion: r7s/v1
+kind: Device
+metadata: {name: virmidi}
+spec: {alsa: VirMIDI}               # the snd-virmidi cable; or your sequencer's Device
+---
+apiVersion: r7s/v1
+kind: PluginHost
+metadata: {name: carla}
+spec: {driver: carla}               # each plugin in its own Carla process (process: perPlugin)
+---
+apiVersion: r7s/v1
+kind: Rig
+metadata: {name: acid}
+spec:
+  host: carla
+  plugins:
+    # One MIDI cable carries every channel; filters split it.
+    - {id: ch1,  lv2: "http://gareus.org/oss/lv2/midifilter#onechannelfilter", parameters: {channel: 1}}
+    - {id: ch2,  lv2: "http://gareus.org/oss/lv2/midifilter#onechannelfilter", parameters: {channel: 2}}
+    - {id: ch10, lv2: "http://gareus.org/oss/lv2/midifilter#onechannelfilter", parameters: {channel: 10}}
+
+    - id: drums                     # General MIDI drum notes: 36 kick, 38 snare, 39 clap, 42/46 hats
+      vst2: DR-910
+      preset: Classic 909           # one of the plugin's built-in programs
+
+    - id: acid1                     # channel 1: square wave, dry and into the reverb
+      lv2: "http://distrho.sf.net/plugins/Nekobi"
+      parameters:
+        waveform: 0
+        cutoff: {value: 30, cc: 74, channel: 1, device: virmidi}
+        resonance: 80
+        env_mod: 70
+        decay: 55
+        accent: 60
+        volume: 60
+    - id: verb                      # Supermassive's "Libra Hall" (LATE 2022 factory preset), copied
+      vst3: ValhallaSupermassive    # from its .vpreset; 100 % wet, so it's used as a send
+      parameters: {mix: 1.0, delaysync: 0.25, delaynote: 0.2857, delay_ms: 0.3333, delaywarp: 0.85, clear: 1.0,
+                   feedback: 0.5, density: 0.55, width: 1.0, lowcut: 0.0, highcut: 0.3939, modrate: 0.131,
+                   moddepth: 0.557, mode: 0.75}
+
+    - id: acid2                     # channel 2: triangle wave, through the distortion
+      lv2: "http://distrho.sf.net/plugins/Nekobi"
+      parameters:
+        waveform: 1
+        cutoff: {value: 20, cc: 74, channel: 2, device: virmidi}
+        resonance: 85
+        env_mod: 80
+        decay: 40
+        accent: 70
+        volume: 45
+    - id: dist
+      lv2: "http://drobilla.net/plugins/mda/Overdrive"
+      parameters: {drive: 0.7, muffle: 0.2, output: 0.4}
+
+  connections:
+    midi:
+      - {from: "virmidi:midi_capture", to: "ch1:midiin"}
+      - {from: "virmidi:midi_capture", to: "ch2:midiin"}
+      - {from: "virmidi:midi_capture", to: "ch10:midiin"}
+      - {from: "ch1:midiout",  to: "acid1:lv2_events_in"}
+      - {from: "ch2:midiout",  to: "acid2:lv2_events_in"}
+      - {from: "ch10:midiout", to: "drums:midi_in"}
+    audio:
+      - {from: "drums:output_1", to: "speakers:playback_l"}          # dry
+      - {from: "drums:output_2", to: "speakers:playback_r"}
+      - {from: "acid1:lv2_audio_out_1", to: "speakers:playback_l"}   # dry 303 ...
+      - {from: "acid1:lv2_audio_out_1", to: "speakers:playback_r"}
+      - {from: "acid1:lv2_audio_out_1", to: "verb:input_1"}          # ... and its reverb send
+      - {from: "acid1:lv2_audio_out_1", to: "verb:input_2"}
+      - {from: "verb:output_1", to: "speakers:playback_l"}
+      - {from: "verb:output_2", to: "speakers:playback_r"}
+      - {from: "acid2:lv2_audio_out_1", to: "dist:left_in"}
+      - {from: "acid2:lv2_audio_out_1", to: "dist:right_in"}
+      - {from: "dist:left_out",  to: "speakers:playback_l"}
+      - {from: "dist:right_out", to: "speakers:playback_r"}
+---
+apiVersion: r7s/v1
+kind: ActiveRig
+metadata: {name: current}
+spec: {rig: acid}

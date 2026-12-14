@@ -14,8 +14,9 @@
 
 **Declare your audio rig in YAML. r7s makes it real and keeps it that way.**
 
-r7s is a Kubernetes-style host for LV2 plugins on Linux. You describe the
-rig declaratively:
+r7s is a Kubernetes-style host for audio plugins on Linux: LV2, VST3 and
+VST2, and even Windows plugins through Wine. You describe the rig
+declaratively:
 - plugins
 - their parameters
 - MIDI knob mappings
@@ -795,7 +796,11 @@ spec:
     listen: 127.0.0.1:7377                # 0.0.0.0:7377 to expose the read-only UI on your LAN
 ```
 
-More examples: [`examples/`](examples/). The full design, including
+More examples: [`examples/`](examples/), including
+[`acid-house`](examples/acid-house/rig.yaml): a 909 and two 303s split by
+MIDI channel, with a reverb send and a distortion (Linux and Windows
+plugins in one rig), and a script that plays 8 bars into it and records the
+mix to a WAV. The full design, including
 reconcile semantics and why each choice was made, is in
 [`docs/DESIGN.md`](docs/DESIGN.md).
 
@@ -930,7 +935,7 @@ r7s is architecture-independent (Python, plus a jalv you build on the Pi).
 - **Apps need a window manager that honours WM_DELETE_WINDOW** for a polite
   close (any X11 one does); otherwise r7s falls back to SIGTERM, and a
   program that only saves on window close won't save.
-- **LV2, plus VST3 on Carla hosts.** VST3s take 0–1 parameter values;
+- **LV2, plus VST3 and VST2 on Carla hosts.** VST3s and VST2s take 0–1 parameter values;
   Windows plugins (VST3 and VST2, 64- and 32-bit) run through Wine
   (experimental). A VST2 bank (`.fxb`) loads one program into a Linux
   plugin. CLAP is reserved in the
@@ -951,7 +956,7 @@ Planned or under consideration, roughly in priority order:
   within a rig) from a foot controller's program changes.
 - **VST3 parameter values in the plugin's own units** (dB, Hz) instead
   of 0–1.
-- **CLAP** with a newer Carla, and VST2.
+- **CLAP** with a newer Carla.
 - **mod-host driver:** a single-process headless engine for small
   devices.
 - **MIDI filtering on connections** (e.g. `channels: [10]`), without a
