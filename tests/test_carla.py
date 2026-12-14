@@ -50,6 +50,27 @@ def test_per_plugin_helpers_are_separate():
     c.stop()
 
 
+def test_windows_plugins_get_a_helper_of_their_own_on_a_shared_host():
+    b = backend()
+    a = b.start(InstanceSpec("a", "urn:a", host="carla"), {})
+    c = b.start(InstanceSpec("c", "urn:c", host="carla"), {})
+    w = b.start(InstanceSpec("w", "/x/Ferric.dll", host="carla", format="vst2", platform="win32"), {})
+    w64 = b.start(InstanceSpec("w64", "/x/Verb.vst3", host="carla", format="vst3", platform="win64"), {})
+    assert a.pid == c.pid and a.shared
+    assert len({a.pid, w.pid, w64.pid}) == 3 and not w.shared and not w64.shared
+    assert b.info()["helpers"] == sorted({a.pid, w.pid, w64.pid})
+    # each helper its own JACK client name, or PipeWire prefixes the plugins' client names
+    assert {b._helper_env(None)["R7S_CARLA_CLIENT"], b._helper_env(w.spec)["R7S_CARLA_CLIENT"]} == \
+        {"r7s-host-carla", "r7s-host-carla-w"}
+    w.helper.proc.kill()  # the crash Carla's bridge code can have: only that plugin goes
+    assert wait_for(lambda: not w.alive())
+    assert a.alive() and c.alive() and w64.alive()
+    w64.stop()
+    assert not w64.alive() and a.alive()
+    b.close()
+    assert wait_for(lambda: not a.alive())
+
+
 def test_a_failed_load_and_a_failed_start_are_backend_errors():
     b = backend()
     with pytest.raises(BackendError, match="cannot load urn:fail"):

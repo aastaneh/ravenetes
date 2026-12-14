@@ -448,7 +448,7 @@ def _no_session(h):
 
 
 def test_a_shared_host_crash_is_one_event_and_everything_restarts(h):
-    h.put(DEVICE + "---" + CARLA + "---" + carla_rig())
+    h.put(DEVICE + "---" + CARLA.replace("display: auto", "display: auto, carla: {process: shared}") + "---" + carla_rig())
     h.sync()
     carla = h.backends["carla"]
     carla.crash_shared(-11)
@@ -463,7 +463,7 @@ def test_a_shared_host_crash_is_one_event_and_everything_restarts(h):
 def test_replacing_or_removing_a_host_closes_its_backend(h):
     h.put(DEVICE + "---" + CARLA + "---" + carla_rig())
     h.sync()
-    h.put(CARLA.replace("display: auto", "display: auto, carla: {process: perPlugin}"))
+    h.put(CARLA.replace("display: auto", "display: auto, carla: {process: shared}"))
     h.sync()
     assert h.backends["carla"].closed == 1
 

@@ -6,6 +6,9 @@ Carla spike). Carla runs in multiple-clients mode, so every plugin is its own
 JACK client named `r7s-<id>` whether it shares a helper or not:
 
 - `process: shared`: one helper per PluginHost; an instance is a slot in it.
+  Windows (bridged) plugins are the exception: each gets a helper of its own,
+  so a failure in Carla's bridge code takes down one plugin, not the host
+  (docs/DESIGN.md, "Isolating Windows plugins").
 - `process: perPlugin`: one helper per plugin, like jalv.
 """
 
@@ -273,8 +276,8 @@ class CarlaBackend:
     def info(self) -> dict:
         return {"backend": self.name, "path": str(LIBRARY) if LIBRARY.is_file() else None,
                 "version": None, "process": self.process,
-                "helpers": ([self._shared.pid] if self._shared and self._shared.alive() else [])
-                if self.process == "shared" else sorted(i.pid for i in self._instances.values() if i.alive())}
+                "helpers": sorted({*([self._shared.pid] if self._shared and self._shared.alive() else []),
+                                   *(i.pid for i in self._instances.values() if not i.shared and i.alive())})}
 
     def can_show_windows(self) -> bool:
         return self.display != "never" and display_available(self.env)
@@ -289,7 +292,10 @@ class CarlaBackend:
         env["LV2_PATH"] = ":".join(dict.fromkeys([*paths, *self.plugin_paths]))
         env["R7S_CARLA_LIB"] = str(LIB_DIR)
         env["R7S_CARLA_BINDINGS"] = str(BINDINGS_DIR)
-        env["R7S_CARLA_CLIENT"] = f"r7s-host-{self.host}"
+        # One name per helper: PipeWire renames a second client of the same name
+        # (`r7s-host-carla.121`), and the plugin clients in that process then get
+        # its name as a prefix (`r7s-host-carla.121/r7s-ferric`), not `r7s-ferric`.
+        env["R7S_CARLA_CLIENT"] = f"r7s-host-{self.host}" + (f"-{spec.id}" if spec is not None else "")
         return env
 
     def _dispatch(self, msg: dict) -> None:
@@ -312,7 +318,7 @@ class CarlaBackend:
     def start(self, spec: InstanceSpec, params: dict[str, float]) -> CarlaInstance:
         if self.command is None and not LIBRARY.is_file():
             raise BackendError(f"Carla isn't installed; {INSTALL_HINT}")
-        shared = self.process == "shared"
+        shared = self.process == "shared" and spec.platform == "native"
         if shared:
             helper = self._shared_helper()
         else:

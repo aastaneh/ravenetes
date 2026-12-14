@@ -722,7 +722,7 @@ spec:
   driver: carla                 # needs Carla installed (see Install)
   display: auto                 # auto | always | never: may plugins open windows?
   carla:
-    process: shared             # shared: one Carla for all its plugins | perPlugin
+    process: perPlugin          # perPlugin (default): one Carla per plugin | shared
 ```
 
 To give a plugin its window, run it on a Carla host and set `ui: true`:
@@ -742,8 +742,15 @@ close stays closed until you reopen it, an apply changes `ui` (or
 `display`), or the plugin restarts. `ui` and `display` changes are applied
 without restarting the plugin.
 Rigs still name LV2 ports by their symbols on Carla hosts; r7s translates
-them to Carla's port names. Carla hosts also run [VST3 plugins](#vst3-plugins). With `process: shared`, a crash of the Carla
-process restarts all of its plugins together (one `HostCrashed` event).
+them to Carla's port names. Carla hosts also run [VST3 plugins](#vst3-plugins). By default (`process:
+perPlugin`) each plugin runs in a Carla process of its own, so a crash stops
+one plugin and r7s restarts it while the rest of the rig plays on. That
+costs about 15 MB of memory and 1.5 % of a CPU core per plugin. On a small
+machine, `process: shared` runs all of a host's plugins in one Carla
+process instead; then a crash restarts all of them together (one
+`HostCrashed` event). Windows plugins still get a process of their own on a
+`shared` host, since Carla's Wine bridge code is the likeliest to crash.
+Stick with `perPlugin` unless you're short of memory.
 
 Which host runs a plugin? The first of these that is set:
 1. `host:` on the plugin

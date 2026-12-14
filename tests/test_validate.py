@@ -266,3 +266,8 @@ def test_jalv_path_is_deprecated():
     assert any("jalvPath is deprecated" in m for m in msgs(t1(cfg), "warning"))
     ds = t1(host("jalv", "{driver: jalv}") + cfg)
     assert any("jalvPath is ignored" in m for m in msgs(ds, "warning"))
+
+
+def test_carla_hosts_run_each_plugin_in_its_own_process_by_default():
+    from r7s.schema import CarlaHostSpec
+    assert CarlaHostSpec().process == "perPlugin"

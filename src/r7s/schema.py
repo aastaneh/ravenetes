@@ -246,7 +246,7 @@ class JalvHostSpec(Model):
 
 
 class CarlaHostSpec(Model):
-    process: Literal["shared", "perPlugin"] = "shared"
+    process: Literal["shared", "perPlugin"] = "perPlugin"  # perPlugin: a crash stops one plugin
 
 
 class ModHostSpec(Model):

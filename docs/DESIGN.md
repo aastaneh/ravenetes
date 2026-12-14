@@ -190,7 +190,7 @@ spec:
   driver: carla
   display: auto                # auto | always | never; only for drivers with native UIs
   carla:
-    process: shared            # shared (one Carla for all its plugins) | perPlugin
+    process: perPlugin         # perPlugin (default: one Carla per plugin) | shared (one for all)
 ```
 
 - **Machine-specific, like Device.** A Device hides hardware IDs behind an
@@ -1410,6 +1410,91 @@ found in the same backup: `80sBrassSaw_-_01.fxp` left it silent until the
 program-into-bank splice; with it, a held C2 measured -22.4 dB with 463 zero
 crossings/s against its `Startup` program's -20.7 dB and 197/s.
 
+## Isolating Windows plugins
+
+On a `process: shared` Carla host, each Windows (bridged) plugin gets a
+Carla helper of its own; native plugins keep sharing one. `process:
+perPlugin` is unchanged (every plugin alone), and is now the default.
+
+- **Default: `perPlugin`.** Reliability first: a Carla crash of any kind
+  (the bridge race below, or a plugin's own, like TAL-BassLine-101's under "Still seen") then stops
+  one plugin, which r7s restarts on its own backoff, and the rest of the rig
+  keeps playing. The cost is the same per plugin as measured below for
+  Windows plugins, about 15 MB and 1.5 % of a core, which a rig of a dozen
+  or two plugins affords on any machine that runs Wine plugins at all.
+  `shared` stays for small machines and large native rigs; it still
+  isolates Windows plugins. A stored PluginHost without `process:` switches
+  to `perPlugin` when r7sd is upgraded, restarting its plugins once.
+
+- **Why.** A bridged plugin's DSP already runs in its own Wine process, so
+  a plugin that crashes inside Wine takes down only its bridge. But each
+  bridge also has a host-side half (Carla's `CarlaPluginBridge`) inside the
+  helper, and a failure there kills the helper and every plugin in it. One
+  was found importing old 32-bit plugins: loading 12 instruments and then
+  FerricTDSmkII on one shared host crashed Carla 3 times out of 3, in r7s
+  and in a bare Carla engine without r7s. Carla's engine got a buffer-size
+  change from PipeWire (512 to 256 frames) while Ferric's bridge was still
+  starting; the bridge had taken its buffer size when it was created and
+  missed the change, Carla then failed `frames <= fBufferSize` in
+  `CarlaPluginBridge.cpp` hundreds of times and segfaulted. Ferric alone
+  loaded 5 times out of 5; it starts slowly (2-7 s against 0.6 s for the
+  others), which widens the window. The buffer size changes when the
+  graph's latency needs change (another program starting or stopping
+  audio), which r7s doesn't control.
+- **Why not detect risky plugins ahead of time.** Nothing in the plugin file
+  predicts it: it's a race in Carla that any bridged plugin can hit, more
+  likely the slower it starts. Timing a plugin's start in the probe would
+  only guess.
+- **Why only bridged plugins.** Native plugins go through Carla's in-process
+  code paths, which are tested much more widely, and they're cheap to
+  share. Wine adds the bridge protocol, Wine itself and old plugins written
+  for other hosts. Isolating everything is already one setting away
+  (`process: perPlugin`).
+- **Why not lock the buffer size.** Forcing PipeWire's quantum
+  (`clock.force-quantum`) changes it for the whole system.
+- **How.** The Carla backend decides per plugin: a plugin whose `platform`
+  isn't `native` gets its own helper (its own Carla engine, in a working
+  folder of its own like `perPlugin`'s) even when the host is `shared`.
+  Nothing else changes: the instance isn't `shared`, so its death is a
+  plugin `Crashed` event with per-plugin backoff, not a `HostCrashed` that
+  restarts the host's other plugins. The host's info lists all its helper
+  processes. No new field: if a reason to keep bridged plugins in the
+  shared helper turns up, a host setting can be added then.
+- **One JACK client name per helper.** Every helper used to open Carla's
+  engine as `r7s-host-<host>`. PipeWire renames a second client of the same
+  name (`r7s-host-carla.121`), and the plugin clients in that process then
+  get its name as a prefix (`r7s-host-carla.121/r7s-ferric:input_1`), so
+  r7s never found their ports and the rig stayed `Progressing`. That was
+  already true of `perPlugin` hosts with more than one plugin. A helper of
+  one plugin now names its engine `r7s-host-<host>-<id>`; the shared one
+  keeps `r7s-host-<host>`.
+- **Cost.** One more Carla engine (a Python process with Carla's library,
+  and one more JACK client) per Windows plugin. Measured on an i7-1270P with
+  the 18-plugin rig above (17 Windows VST2s, 1 native), one run before and
+  one after, 30 s idle and 30 s playing chords into every instrument; CPU in
+  % of one core, memory as PSS (shared pages split between processes):
+
+  | | before (shared) | after (isolated) | change |
+  |---|---|---|---|
+  | Carla helpers | 1 | 18 | +17 |
+  | Memory, all r7s, Carla and Wine processes | 1306 MB | 1578 MB | +273 MB (about 15 MB per Windows plugin) |
+  | CPU idle | 151.5 % | 174.4 % | +23 % (about 1.4 % per plugin) |
+  | CPU playing | 254.2 % | 279.4 % | +25 % |
+  | Ready after apply | 35.8 s, with a Carla crash | 27.6 s | |
+
+  The Wine bridges themselves are most of the cost either way (948-962 MB,
+  106-112 % idle, about 200 % playing); the change is almost all in the
+  helpers (78 MB to 336 MB, 18.7 % to 34.5 % idle). For a rig of only native
+  plugins nothing changes.
+- **Still seen.** In the second run after the change, the shared helper,
+  holding only the native TAL-BassLine-101, segfaulted once (no bridge
+  assertion) while the last plugins loaded, during xruns; r7s restarted it
+  alone, and the rig was `Ready` in 27.6 s. A load with the `perPlugin`
+  default showed whose it is: TAL-BassLine-101 crashed in a helper of its
+  own (exit -11, restarted 1 s later, `Ready` in 27 s) while the other 17
+  plugins played on. So it's that plugin's old Linux build, in 2 of 4 loads,
+  not Carla; it is exactly the case `perPlugin` contains.
+
 ## Decision log (2026-11-15)
 
 | Question | Decision |
@@ -1478,3 +1563,5 @@ crossings/s against its `Startup` program's -20.7 dB and 197/s.
 | An app's window | The program itself: `ui` starts it, closing it (exit 0) is a user close, not a crash; tray and `r7sctl window` hide and show a running app (it keeps playing), or start a stopped one |
 | App presets | Named in the App: MIDI (program change, bank, CCs, raw) sent from r7s's own port `presetDelay` after the app opens its MIDI input, on every start and live on apply; or `args` added to the command. Absolute messages, never relative knob turns |
 | Stopping an app | `WM_DELETE_WINDOW` first, so programs save state, then SIGTERM, then SIGKILL |
+| Windows plugins on a shared Carla host | Each in a Carla helper of its own, so a crash in Carla's bridge code takes down one plugin, not the host; native plugins still share. No setting for now |
+| Default Carla `process` | `perPlugin` (was `shared`): a crash stops one plugin; about 15 MB and 1.5 % of a core per plugin. `shared` is opt-in |
