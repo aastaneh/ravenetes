@@ -270,6 +270,14 @@ def register(main: click.Group) -> None:  # noqa: C901 (one place for all comman
         if kind == "ActiveRig":
             return _table([[p + i["name"], i["manifest"]["spec"]["rig"], _age(i.get("appliedAt"))] for i in items],
                           ["NAME", "RIG", "AGE"])
+        if kind == "App":
+            rows = []
+            for i in items:
+                spec = i["manifest"].get("spec") or {}
+                cmd = (spec.get("command") or ["-"])[0]
+                rows.append([p + i["name"], cmd, ", ".join((spec.get("audio") or {}).get("outputs") or []) or "-",
+                             "yes" if spec.get("midi") else "no", _age(i.get("appliedAt"))])
+            return _table(rows, ["NAME", "PROGRAM", "OUTPUTS", "MIDI", "AGE"])
         rows = []
         for i in items:
             spec = i["manifest"].get("spec") or {}
@@ -309,6 +317,9 @@ def register(main: click.Group) -> None:  # noqa: C901 (one place for all comman
                     extra = p.get("lastError") or (f"exit {p['lastExit']}" if p.get("lastExit") is not None else "")
                     if p.get("retryIn"):
                         extra += f", retry in {p['retryIn']}s"
+                    if ps := p.get("preset"):
+                        extra += f", preset {ps.get('name')}" + (
+                            "" if ps.get("state") == "Sent" else f" pending: {ps.get('reason')}")
                     window = p.get("window")
                     rows.append(["  " + pid, p.get("state"), p.get("host") or "-", p.get("pid") or "-",
                                  p.get("restarts", 0), p.get("client"),

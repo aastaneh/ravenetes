@@ -74,6 +74,7 @@ spec:
 - [Discovering your hardware](#discovering-your-hardware)
 - [Installing LV2 plugins](#installing-lv2-plugins)
 - [VST3 plugins](#vst3-plugins)
+- [Standalone programs (apps)](#standalone-programs-apps) (experimental)
 - [Writing rigs](#writing-rigs)
 - [Day-to-day commands](#day-to-day-commands)
 - [Web UI](#web-ui)
@@ -396,6 +397,123 @@ result is cached in `~/.cache/r7s/vst3`.
 
 ---
 
+## Standalone programs (apps)
+
+> **Experimental.** Apps are other people's programs, each with its own
+> ideas about audio, MIDI, windows and saving, so expect corner cases. If
+> the instrument is also installed as an LV2 or VST3 plugin (Helm is, as
+> `http://tytel.org/helm`), use the plugin: you get live parameters, CC
+> mappings, presets and windows. `kind: App` may change in later versions.
+
+Some instruments aren't plugins: they're programs with their own window,
+like the [fm1-emu](https://github.com/joakimeriksson/fm1-emu) FM-1 emulator.
+r7s can still put them in a rig. Describe the program once with `kind: App`:
+
+```yaml
+apiVersion: r7s/v1
+kind: App
+metadata: {name: fm1}
+spec:
+  command: [~/.local/opt/fm1-emu/fm1-live, --fwsc, ~/src/deviant/app/build/deviant.fwsc,
+            --midi, "{midi}", --flash, "{state}/flash.bin"]
+  audio: {outputs: [output_FL, output_FR]}   # its ALSA playback, as JACK ports
+  midi: {}                                   # it reads MIDI from the ALSA sequencer
+  stopTimeout: 5                             # seconds to save and quit when r7s closes it
+```
+
+Then use it in a rig with `app:` in place of `lv2:`/`vst3:`, and cable it
+like any plugin:
+
+```yaml
+  plugins:
+    - {id: fm1, app: fm1}            # ui: false = don't start it with the rig
+  connections:
+    midi:  [{from: "keys:midi_capture", to: "fm1:midi_in"}]
+    audio: [{from: "fm1:output_FL", to: "speakers:playback_1"},
+            {from: "fm1:output_FR", to: "speakers:playback_2"}]
+```
+
+- **The command** can use `{midi}` (the sequencer port r7s makes for it;
+  pass it to the program's "MIDI input" option), `{state}` (a folder of its
+  own under r7sd's state directory, for files it saves), `{client}` and
+  `{id}`. `~` is expanded.
+- **Audio** goes through PipeWire's ALSA plugin, named `r7s-<id>` and not
+  connected anywhere until your rig says so.
+- **MIDI** goes over the ALSA sequencer: r7s connects your Device's MIDI
+  straight into the program's own input, and keeps it connected across
+  hotplugs and restarts. Programs that open every MIDI input themselves
+  (Helm and other JUCE programs) don't need `{midi}`: r7s finds their input
+  by process. They pick their inputs at startup, so restart them after
+  plugging in a new controller.
+- **The window is the program.** Closing it quits the program, and r7s
+  treats that as you closing it, not a crash: it shows as `Closed`, isn't
+  restarted, and doesn't make the rig Degraded. Start it again from the
+  [tray](#plugin-window-tray) or with `r7sctl window open fm1`. If it
+  crashes (a non-zero exit), it's restarted like any plugin.
+- **Hiding isn't quitting.** Unchecking it in the tray (or
+  `r7sctl window close fm1`) hides the window; the program keeps running,
+  playing and holding its state, and checking it brings the same window
+  back. Closing the window from your window manager quits the program
+  instead (it gets the same request as any window close), so use the tray
+  to put an app out of the way.
+- **Stopping is polite.** When r7s stops an app (a rig change, `ui: false`,
+  r7sd shutting down), it first closes its window the way your
+  window manager would, so the program can save, then waits `stopTimeout`
+  seconds before SIGTERM.
+- Apps have no `parameters`; control them over MIDI, or with presets.
+
+### App presets
+
+An App can name sounds that a rig picks with `preset:`. Use absolute
+messages such as a program change, not "turn the knob +8": the program may
+remember where it was last time.
+
+```yaml
+kind: App
+spec:
+  # ...command, audio, midi as above
+  presets:
+    vowels: {program: 8}                         # deviant: slot 9 (program changes count from 0)
+    dark-vowels: {program: 8, cc: {74: 40}}      # then CCs (74: cutoff), in order
+    bank-b: {bank: 1, program: 0, channel: 2}    # bank = CC 0/32; channel defaults to 1
+    raw: {midi: ["F0 7D 01 F7"]}                 # any other message, in hex
+    dx7: {args: [--syx, ~/banks/dx7.syx]}        # flags added to the command
+  presetDelay: 1        # seconds to let it boot after it opens its MIDI input (default 1)
+---
+kind: Rig
+spec:
+  plugins:
+    - {id: fm1, app: fm1, preset: vowels}
+```
+
+Helm, for example, selects patches with CC 0 (the bank folder), CC 32 (the
+category) and a program change (the patch), each counted from 0 in
+alphabetical order. `bank: 5` sends CC 0 = 0 and CC 32 = 5:
+
+```yaml
+kind: App
+metadata: {name: helm}
+spec:
+  command: [/usr/bin/helm]
+  audio: {outputs: [output_FL, output_FR]}
+  midi: {}
+  presets:
+    oz-gold: {bank: 5, program: 29}   # Factory Presets / Lead / OZ Gold
+```
+
+- **MIDI presets** are sent from r7s's own port for the app (the one `{midi}`
+  names), so they work without a keyboard connected. The App needs `midi:`.
+  They're sent after every start or restart, once `presetDelay` has passed;
+  an `apply` that changes `preset:` sends the new one at once, without
+  restarting the program. Hiding and showing the window doesn't resend.
+- **`args` presets** change the command line, so switching to or from one
+  restarts the program.
+- The preset sets the starting sound; changes you make afterwards stand.
+  `r7sctl describe rig` shows it (`preset vowels`, or why it's pending), and
+  the log records `PresetLoaded`.
+
+---
+
 ## Writing rigs
 
 A rig file is one or more YAML documents of four kinds.
@@ -605,7 +723,10 @@ ssh -L 7377:localhost:7377 pi      # then open http://localhost:7377
 ## Plugin window tray
 
 For plugins on a [Carla host](#pluginhost-optional-how-plugins-run), a tray
-icon gets their windows back after you close them:
+icon gets their windows back after you close them. It also lists
+[apps](#standalone-programs-apps): for them, unchecking hides the window
+while the program keeps playing, and checking shows it again (or starts the
+program if you quit it):
 
 ```bash
 r7sctl tray                        # runs in the foreground
@@ -677,6 +798,11 @@ r7s is architecture-independent (Python, plus a jalv you build on the Pi).
 - **Plugin windows need Carla.** On jalv hosts plugins run headless: jalv
   can't show a plugin's own GUI and still take live parameter changes. Run
   the plugin on a `driver: carla` PluginHost instead.
+- **Apps are experimental**, and the App schema may change. Prefer a
+  plugin when the instrument has one.
+- **Apps need a window manager that honours WM_DELETE_WINDOW** for a polite
+  close (any X11 one does); otherwise r7s falls back to SIGTERM, and a
+  program that only saves on window close won't save.
 - **LV2, plus VST3 on Carla hosts.** VST3s take 0–1 parameter values;
   Windows-only plugins don't load. CLAP is reserved in the
   schema; see the roadmap.

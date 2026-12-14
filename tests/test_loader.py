@@ -78,8 +78,30 @@ def test_plugin_format_rules():
         - {id: c, vst3: /x.vst3, bundle: ./x}
         """))
     msgs = [m for _, _, m in errors(r)]
-    assert msgs.count("set exactly one plugin format: 'lv2', 'vst3', or 'clap'") == 2
+    assert msgs.count("set exactly one of 'lv2', 'vst3', 'clap' (plugins) or 'app' (an App)") == 2
     assert "'bundle' only applies to lv2 plugins" in msgs
+
+
+def test_app_plugins_and_app_resources():
+    r = parse(rig(plugins="""
+        - {id: a, app: fm1, host: carla}
+        - {id: b, app: fm1, parameters: {x: 1}}
+        - {id: c, app: fm1, ui: false}
+        """))
+    msgs = [m for _, _, m in errors(r)]
+    assert "an app doesn't run on a PluginHost; remove 'host'" in msgs
+    assert "apps have no 'parameters'; they're controlled over MIDI (a preset can set their sound)" in msgs
+    assert len(msgs) == 2
+    app = parse("""
+        apiVersion: r7s/v1
+        kind: App
+        metadata: {name: fm1}
+        spec:
+          command: [fm1-live, --midi, "{midi}", --flash, "{state}/flash.bin", "{nope}"]
+          audio: {outputs: [output_FL, output_FR]}
+          stopTimeout: 3
+        """)
+    assert any("unknown template {nope}" in m for _, _, m in errors(app))
 
 
 def test_param_value_forms():

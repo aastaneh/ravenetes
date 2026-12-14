@@ -19,7 +19,7 @@ from .hw.resolve import DeviceResolution
 from .loader import LoadResult
 from .lv2.model import Plugin
 from .lv2.world import PluginWorld
-from .schema import Device, Display, ParamMapping, Rig, param_initial
+from .schema import APP_HOST, Device, Display, ParamMapping, Rig, param_initial
 from .validate import SECTIONS, scale_point_value
 
 
@@ -36,6 +36,11 @@ class DesiredPlugin:
     driver: str = "jalv"  # the host's driver: it decides JACK port names
     window: bool = False  # open its native window (ui: true, on a host that has windows)
     windows_possible: bool = False  # the host could show one (driver has windows, display isn't never)
+    # Apps: MIDI a preset sends after each start (not part of the instance:
+    # changing it doesn't restart the program), and how long to wait first.
+    app_preset_midi: tuple[bytes, ...] = ()
+    app_preset_delay: float = 0.0
+    app_preset_note: str = ""
 
     def jack_port(self, symbol: str) -> str:
         """Full JACK name of one of this plugin's ports, given its LV2 symbol."""
@@ -63,9 +68,15 @@ class DesiredEdge:
     src: str | None = None  # JACK port names, once resolvable
     dst: str | None = None
     reason: str | None = None  # why it can't be resolved
+    # MIDI into an app goes over the ALSA sequencer, not JACK: the source's
+    # sequencer address, and the app's plugin id (src/dst stay None).
+    seq_src: tuple[int, int] | None = None
+    app: str | None = None
 
     @property
     def resolved(self) -> bool:
+        if self.app is not None:
+            return self.seq_src is not None
         return self.src is not None and self.dst is not None
 
 
@@ -125,7 +136,32 @@ def compute_desired(
     hosts = host_specs(resources)
     fallback = default_host(resources)
 
+    from .apps import app_plugin, app_specs, describe_preset, preset_messages  # noqa: PLC0415
+
+    apps = app_specs(resources)
     for p in rig.spec.plugins:
+        if p.app is not None:
+            aspec = apps.get(p.app)
+            if aspec is None:
+                desired.errors.append(f"{p.id}: no App named {p.app!r}")
+                continue
+            preset = aspec.presets.get(p.preset) if p.preset is not None else None
+            if p.preset is not None and preset is None:
+                desired.errors.append(f"{p.id}: App {p.app!r} has no preset {p.preset!r}")
+                continue
+            spec = InstanceSpec(id=p.id, uri=f"app:{p.app}", host=APP_HOST, format="app",
+                                command=tuple(aspec.command) + tuple(preset.args if preset else ()),
+                                env=tuple(sorted(aspec.env.items())),
+                                stop_timeout=aspec.stop_timeout, midi=aspec.midi is not None)
+            # An app's window is the program: ui (default true) starts it with the rig.
+            desired.plugins[p.id] = DesiredPlugin(
+                spec=spec, params={}, plugin=app_plugin(p.app, aspec), driver="app",
+                window=p.ui is not False, windows_possible=True,
+                preset_label=p.preset,
+                app_preset_midi=preset_messages(preset) if preset else (),
+                app_preset_delay=aspec.preset_delay,
+                app_preset_note=describe_preset(preset) if preset else "")
+            continue
         host = host_for(p, rig.spec, fallback)
         if host not in hosts:
             desired.errors.append(f"{p.id}: no PluginHost named {host!r}")
@@ -200,6 +236,19 @@ def compute_desired(
 
     inline_cache: dict[str, DeviceResolution] = {}
 
+    def seq_end(raw: str) -> tuple[tuple[int, int] | None, str | None]:
+        """A Device's MIDI capture port as a sequencer address (into an app)."""
+        try:
+            ep = parse_endpoint(raw)
+        except EndpointError as e:
+            return None, str(e)
+        dp = parse_device_port(ep.port)
+        res = desired.devices.get(ep.node) if not ep.is_inline else None
+        if dp is None or dp.kind != "midi" or res is None:
+            return None, f"{raw}: an app's MIDI comes from a Device's midi_capture port"
+        addr, err = res.seq_source(dp.index, ep.port)
+        return addr, (f"{ep.node}: {err}" if err else None)
+
     def end(raw: str) -> tuple[str | None, str | None]:
         try:
             ep = parse_endpoint(raw)
@@ -231,6 +280,16 @@ def compute_desired(
     for section in SECTIONS:
         for i, c in enumerate(getattr(rig.spec.connections, section)):
             edge = DesiredEdge(section, i, c.from_, c.to)
+            try:
+                to_node = parse_endpoint(c.to).node
+            except EndpointError:
+                to_node = None
+            target = desired.plugins.get(to_node) if to_node else None
+            if section == "midi" and target is not None and target.driver == "app":
+                edge.app = to_node
+                edge.seq_src, edge.reason = seq_end(c.from_)
+                desired.edges.append(edge)
+                continue
             edge.src, e1 = end(c.from_)
             edge.dst, e2 = end(c.to)
             edge.reason = e1 or e2

@@ -56,6 +56,17 @@ class Managed:
 
 
 @dataclass
+class AppIntent:
+    """Whether an app should be running (docs/DESIGN.md, App). Starts as the
+    spec's `ui`; the user closing its window, or the tray, changes it; a
+    change to the App or `ui` resets it."""
+
+    spec: InstanceSpec
+    ui: bool
+    running: bool
+
+
+@dataclass
 class WindowRequest:
     """A request about a running plugin from the API (tray, r7sctl): open or
     close its window, or (kind "state") fetch its state for a preset.
@@ -95,6 +106,7 @@ class Reconciler:
         make_cc_router: Callable[[Callable[[str, str, float], None]], object] | None = None,
         eventlog: EventLog | None = None,
         make_sink: Callable[[str], object] | None = None,
+        app_midi=None,
     ):
         self.store = store
         self._make_backend = make_backend
@@ -118,6 +130,11 @@ class Reconciler:
         self._stored_hosts: set[str] = set()
         self._no_display: set[str] = set()  # hosts already told there's no graphical session
         self._window_requests: list[WindowRequest] = []
+        self.app_midi = app_midi  # AppMidi: MIDI into apps over the sequencer
+        self.app_intent: dict[str, AppIntent] = {}
+        self.app_midi_status: dict[str, tuple[set, str | None]] = {}
+        self.app_presets: dict[str, dict] = {}  # app id -> {name, state, reason, key}
+        self._preset_due: float | None = None  # when a waiting app preset is next due
         self.world: PluginWorld | None = None
         self._world_rev = -1
         self.hw: Hardware | None = None
@@ -221,6 +238,8 @@ class Reconciler:
             self._thread.join(timeout=15)
         else:
             self._stop_all("daemon shutting down")
+        if self.app_midi is not None:
+            self.app_midi.close()
         if self.graph:
             self.graph.close()
 
@@ -257,9 +276,10 @@ class Reconciler:
 
     def _next_wait(self) -> float:
         with self.lock:
-            if not self._hw_followups:
+            due = [t for t in (self._hw_followups[:1] + [self._preset_due]) if t is not None]
+            if not due:
                 return 2.0
-            return max(0.0, min(2.0, self._hw_followups[0] - self.clock()))
+            return max(0.0, min(2.0, min(due) - self.clock()))
 
     def _refresh_hw(self, now: float) -> None:
         with self.lock:
@@ -310,6 +330,17 @@ class Reconciler:
         for pid, m in list(self.managed.items()):
             if not m.instance.alive():
                 rc = m.instance.exit_code()
+                if rc == 0 and getattr(m.instance, "exit_zero_is_close", False):
+                    # Its window is the program: the user closed it. Not a crash.
+                    intent = self.app_intent.get(pid)
+                    if intent is not None:
+                        intent.running = False
+                    del self.managed[pid]
+                    self.crashes.pop(pid, None)
+                    self._last_change = now
+                    self.event("plugin", "WindowClosed", f"plugin/{pid}", "closed by the user (the app exited)",
+                               by="user")
+                    continue
                 rec = self.crashes.setdefault(pid, CrashRecord())
                 rec.restarts += 1
                 rec.last_exit = rc
@@ -340,14 +371,20 @@ class Reconciler:
         for pid in list(self.crashes):
             if pid not in desired.plugins:
                 del self.crashes[pid]
+        self._sync_app_intents(desired)
 
         # 3. start what's missing
         for pid, want in desired.plugins.items():
             if pid in self.managed:
                 continue
+            intent = self.app_intent.get(pid)
+            if intent is not None and not intent.running:
+                continue  # an app the user (or ui: false) closed
             rec = self.crashes.get(pid)
             if rec and now < rec.next_attempt:
                 continue
+            if want.spec.midi and self.app_midi is not None and (why := self.app_midi.ensure_port(pid)) is not None:
+                self.event("midi", "AppMidiFailed", f"plugin/{pid}", why)
             try:
                 backend = self.backends.get(want.spec.host)
                 if backend is None:
@@ -422,6 +459,10 @@ class Reconciler:
                     continue
             self.owned.discard(edge)
 
+        # 5b. MIDI into apps, over the sequencer; then their presets
+        self._sync_app_midi(desired)
+        self._sync_app_presets(desired, now)
+
         # 6. MIDI CC routes (the router thread does the I/O)
         routes, problems = cc_routes(desired)
         if problems != self.cc_problems:
@@ -432,6 +473,79 @@ class Reconciler:
             self.cc_router.update(routes)
 
         self._publish(resources, desired, graph.ports(), graph.connections(), revision)
+
+    def _sync_app_intents(self, desired: Desired) -> None:
+        for pid in [p for p in self.app_intent if p not in desired.plugins]:
+            del self.app_intent[pid]
+        for pid, want in desired.plugins.items():
+            if want.driver != "app":
+                continue
+            intent = self.app_intent.get(pid)
+            if intent is None or intent.spec != want.spec or intent.ui != want.window:
+                # new, or an apply changed the App or ui: follow the spec again
+                self.app_intent[pid] = AppIntent(want.spec, want.window, want.window)
+            if not self.app_intent[pid].running and pid in self.managed:
+                self._stop_instance(pid, "closed (ui: false)")
+                self.event("plugin", "WindowClosed", f"plugin/{pid}", "app closed (ui: false)", by="r7s")
+
+    def _sync_app_midi(self, desired: Desired) -> None:
+        wanted = {pid for pid, w in desired.plugins.items() if w.driver == "app" and w.spec.midi}
+        for pid in [p for p in self.app_midi_status if p not in wanted]:
+            del self.app_midi_status[pid]
+            if self.app_midi is not None:
+                self.app_midi.drop(pid)
+        for pid in wanted:
+            sources = [e.seq_src for e in desired.edges if e.app == pid and e.seq_src is not None]
+            if self.app_midi is None:
+                self.app_midi_status[pid] = (set(), "r7sd has no ALSA sequencer access")
+            elif pid not in self.managed:
+                self.app_midi_status[pid] = (set(), "the app isn't running")
+            else:
+                before = self.app_midi_status.get(pid, (set(), None))[0]
+                connected, problem = self.app_midi.sync(pid, self.managed[pid].instance.pid, sources)
+                for src in connected - before:
+                    self.event("connection", "Connected", f"connection/{src[0]}:{src[1]}->{pid}:midi_in",
+                               f"sequencer {src[0]}:{src[1]} -> {pid}")
+                self.app_midi_status[pid] = (connected, problem)
+
+    def _sync_app_presets(self, desired: Desired, now: float) -> None:
+        """Send each app's preset once per start, `presetDelay` after it
+        opens its MIDI input; again, live, when an apply changes it."""
+        due = None
+        for pid in [p for p in self.app_presets if p not in desired.plugins]:
+            del self.app_presets[pid]
+        for pid, want in desired.plugins.items():
+            if want.driver != "app" or not want.app_preset_midi:
+                self.app_presets.pop(pid, None)
+                continue
+            m = self.managed.get(pid)
+            st = self.app_presets.setdefault(pid, {})
+            st["name"] = want.preset_label
+            if m is None:
+                st.update(state="Pending", reason="the app isn't running", key=None)
+                continue
+            key = (m.instance.pid, want.app_preset_midi)
+            if st.get("key") == key:
+                continue  # sent to this run of the program
+            if self.app_midi is None:
+                st.update(state="Pending", reason="r7sd has no ALSA sequencer access")
+                continue
+            since = self.app_midi.input_since(pid, m.instance.pid, now)
+            if since is None:
+                st.update(state="Pending", reason="waiting for the app to open its MIDI input")
+                continue
+            if now < since + want.app_preset_delay:
+                st.update(state="Pending", reason="waiting for the app to start up")
+                due = min(due or 1e18, since + want.app_preset_delay)
+                continue
+            if (why := self.app_midi.send(pid, m.instance.pid, want.app_preset_midi)) is not None:
+                st.update(state="Pending", reason=why)
+                continue
+            st.update(state="Sent", reason=None, key=key)
+            self.event("plugin", "PresetLoaded", f"plugin/{pid}",
+                       f"{want.preset_label}: {want.app_preset_note}")
+        with self.lock:
+            self._preset_due = due
 
     def request_window(self, plugin: str, open_: bool, source: str, timeout: float = 10.0) -> tuple[int, dict]:
         """Called from API threads. Live state only: the YAML and what the
@@ -487,6 +601,8 @@ class Reconciler:
         if want is None:
             rig = f"Rig/{desired.rig}" if desired.rig else "no active rig"
             return 404, {"error": f"no plugin {req.plugin!r} in the active rig ({rig})"}
+        if want.driver == "app" and req.kind == "window":
+            return self._app_window_request(req, want)
         m = self.managed.get(req.plugin)
         if m is None:
             return 409, {"error": f"{req.plugin} isn't running"}
@@ -507,8 +623,48 @@ class Reconciler:
                    f"window {verb} from {req.source}", by=req.source)
         return 200, {"plugin": req.plugin, "window": "open" if req.open else "closed", "changed": True}
 
+    def _app_window_request(self, req: WindowRequest, want) -> tuple[int, dict]:
+        """For an app, a window request starts or closes the program."""
+        intent = self.app_intent.get(req.plugin)
+        running = req.plugin in self.managed
+        if intent is None:
+            return 409, {"error": f"{req.plugin} isn't ready yet"}
+        backend = self.backends.get(want.spec.host)
+        if req.open and backend is not None and not backend.can_show_windows():
+            return 409, {"error": "r7sd can't reach a graphical session ($DISPLAY/$WAYLAND_DISPLAY)"}
+        if running:
+            # Running: the tray hides and shows its windows; the program keeps playing.
+            inst = self.managed[req.plugin].instance
+            if req.open == inst.window:
+                return 200, {"plugin": req.plugin, "window": "open" if req.open else "closed", "changed": False}
+            if req.open and inst.show():
+                self.event("plugin", "WindowOpened", f"plugin/{req.plugin}", f"shown from {req.source}",
+                           by=req.source)
+                return 200, {"plugin": req.plugin, "window": "open", "changed": True}
+            if not req.open and inst.hide():
+                self.event("plugin", "WindowClosed", f"plugin/{req.plugin}",
+                           f"hidden from {req.source} (still running)", by=req.source)
+                return 200, {"plugin": req.plugin, "window": "closed", "changed": True}
+            if req.open:
+                return 409, {"error": f"can't show {req.plugin}'s window"}
+            # no window r7s can hide (no X11?): quit it instead, below
+        elif req.open == intent.running:
+            return 200, {"plugin": req.plugin, "window": "opening" if req.open else "closed", "changed": False}
+        intent.running = req.open
+        if req.open:
+            self.crashes.pop(req.plugin, None)
+            self.poke()  # the next pass starts it
+            self.event("plugin", "WindowOpened", f"plugin/{req.plugin}", f"app started from {req.source}",
+                       by=req.source)
+            return 200, {"plugin": req.plugin, "window": "opening", "changed": True}
+        self._stop_instance(req.plugin, f"closed from {req.source}")
+        self.event("plugin", "WindowClosed", f"plugin/{req.plugin}", f"app closed from {req.source}", by=req.source)
+        return 200, {"plugin": req.plugin, "window": "closed", "changed": True}
+
     def _window_state(self, want, m: Managed) -> tuple[str, str | None]:
         """("open" | "closed" | "unsupported", why it's unsupported)."""
+        if want.driver == "app":  # running; the tray may have hidden its window
+            return ("open" if getattr(m.instance, "window", True) else "closed"), None
         host = self._host_specs.get(m.spec.host)
         if host is None or not DRIVERS[host.driver].ui:
             driver = host.driver if host else "?"
@@ -535,8 +691,8 @@ class Reconciler:
                                f"window {'opened' if ev['open'] else 'closed'} by the user", by="user")
             elif ev["kind"] == "error":
                 self.event("plugin", "PluginError", f"plugin/{pid}", ev["message"])
-        if want is None or not getattr(inst, "has_window", False):
-            return
+        if want is None or want.driver == "app" or not getattr(inst, "has_window", False):
+            return  # an app's window is the program: _sync_app_intents handles it
         backend = self.backends.get(m.spec.host)
         target = want.window
         if target and backend is not None and not getattr(backend, "can_show_windows", lambda: True)():
@@ -657,13 +813,19 @@ class Reconciler:
                 if m is not None:
                     up = all(want.jack_port(p.symbol) in ports
                              for p in (want.plugin.ports if want.plugin else [])
-                             if p.type in ("audio", "midi", "cv"))
+                             if p.type in ("audio", "midi", "cv")
+                             and not (want.driver == "app" and p.type == "midi"))  # apps: MIDI over the sequencer
                     st.update(state="Running" if up else "Starting", pid=m.instance.pid,
                               uptime=round(now - m.started_at, 1))
                     st["window"], note = self._window_state(want, m)
                     if note:
                         st["windowNote"] = note
                     ready &= up
+                    if (ps := self.app_presets.get(pid)) is not None:
+                        st["preset"] = {k: v for k, v in ps.items() if k != "key"}
+                        ready &= ps.get("state") == "Sent"  # Progressing while an app boots
+                elif (intent := self.app_intent.get(pid)) is not None and not intent.running:
+                    st.update(state="Closed", window="closed")  # not a problem: the user closed it
                 else:
                     ready = False
                     st["state"] = "CrashLoop" if rec and rec.restarts else "Waiting"
@@ -672,12 +834,29 @@ class Reconciler:
                                   retryIn=max(0.0, round(rec.next_attempt - now, 1)), log=rec.tail)
                 plugins[pid] = st
             conns = []
+            closed_apps = {pid for pid, st in plugins.items() if st.get("state") == "Closed"}
+            closed_clients = {desired.plugins[pid].spec.client + ":" for pid in closed_apps}
             for e in desired.edges:
                 c = {"section": e.section, "from": e.raw_from, "to": e.raw_to,
                      "jackFrom": e.src, "jackTo": e.dst}
+                if e.app is not None:
+                    c["via"] = "alsa-seq"
+                    if e.seq_src is not None:
+                        c["jackFrom"] = f"seq {e.seq_src[0]}:{e.seq_src[1]}"
+                    c["jackTo"] = f"{e.app}:midi_in (seq)"
                 if not e.resolved:
                     c.update(state="Unresolved", reason=e.reason)
                     ready = False
+                elif e.app in closed_apps or any(
+                        (x or "").startswith(cl) for x in (e.src, e.dst) for cl in closed_clients):
+                    c.update(state="Pending", reason="app closed")
+                elif e.app is not None:
+                    connected, problem = self.app_midi_status.get(e.app, (set(), "not checked yet"))
+                    if e.seq_src in connected:
+                        c["state"] = "Connected"
+                    else:
+                        c.update(state="Pending", reason=problem or "waiting for the app")
+                        ready = False
                 elif (e.src, e.dst) in present:
                     c["state"] = "Connected"
                 else:

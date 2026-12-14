@@ -11,7 +11,15 @@ from dataclasses import dataclass
 
 from .loader import LoadResult
 from .lv2.model import Plugin, Port
-from .schema import BUILTIN_HOST, JalvHostSpec, PluginHostSpec, PluginSpec, RigSpec
+from .schema import (
+    APP_HOST,
+    BUILTIN_HOST,
+    Display,
+    JalvHostSpec,
+    PluginHostSpec,
+    PluginSpec,
+    RigSpec,
+)
 
 
 @dataclass(frozen=True)
@@ -27,6 +35,8 @@ DRIVERS: dict[str, Capabilities] = {
     # VST2 isn't wired up yet; CLAP needs a newer Carla than Ubuntu's 2.5.10.
     "carla": Capabilities(frozenset({"lv2", "vst3"}), ui=True, presets=True),
     "mod-host": Capabilities(frozenset({"lv2"}), ui=False, presets=False, implemented=False),
+    # Standalone programs (App): built in, never written as a PluginHost.
+    "app": Capabilities(frozenset({"app"}), ui=True, presets=False),
 }
 
 
@@ -37,6 +47,8 @@ def jack_port_name(driver: str, plugin: Plugin, port: Port) -> str:
     its own `events-in`/`events-out` when the plugin has exactly one MIDI
     port in that direction (several MIDI ports keep their names).
     """
+    if driver == "app":
+        return port.name  # the program's own port name (PipeWire's ALSA plugin: output_FL, ...)
     if driver != "carla":
         return port.symbol
     if port.type == "midi":
@@ -62,7 +74,10 @@ def host_specs(resources: LoadResult) -> dict[str, PluginHostSpec]:
     """Every PluginHost by name, the built-in one included."""
     out = {BUILTIN_HOST: builtin_host(resources)}
     for r in resources.of_kind("PluginHost"):
-        out[r.name] = r.resource.spec
+        if r.name != APP_HOST:  # reserved; validation rejects it
+            out[r.name] = r.resource.spec
+    if resources.of_kind("App") or any(p.app for r in resources.of_kind("Rig") for p in r.resource.spec.plugins):
+        out[APP_HOST] = PluginHostSpec.model_construct(driver="app", display=Display.auto)
     return out
 
 
@@ -72,5 +87,8 @@ def default_host(resources: LoadResult) -> str:
 
 
 def host_for(plugin: PluginSpec, rig: RigSpec, default: str) -> str:
-    """First match wins: plugin, rig, Config defaultHost, built-in."""
+    """First match wins: plugin, rig, Config defaultHost, built-in. Apps
+    always run on the built-in app runner."""
+    if plugin.app is not None:
+        return APP_HOST
     return plugin.host or rig.host or default

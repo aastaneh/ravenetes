@@ -288,6 +288,136 @@ checks each plugin against its host's driver.
   under `setpriv --pdeathsig KILL` from the reconciler thread, as jalv does
   now.
 
+### App
+
+**Status: experimental.** Every program has its own habits (how it picks
+MIDI inputs, whether it waits for its audio to be linked, how it saves,
+which audio API it prefers), and the ones met so far (fm1-live, Helm) each
+needed a new case. The schema may change; `validate` says so on every App.
+Where an instrument also exists as an LV2 or VST3 plugin, the plugin is the
+better choice.
+
+A standalone program that makes sound (an emulator, a soft synth with its
+own window) run as part of a rig. It isn't a plugin, so no PluginHost loads
+it: r7s starts the program itself, supervises it, and wires its audio and
+MIDI like a plugin's. Like Device and PluginHost, an App is
+machine-specific (paths to binaries and firmware), and rigs refer to it by
+name.
+
+```yaml
+apiVersion: r7s/v1
+kind: App
+metadata:
+  name: fm1
+spec:
+  command: [~/.local/opt/fm1-emu/fm1-live, --fwsc, ~/src/deviant/app/build/deviant.fwsc,
+            --midi, "{midi}", --flash, "{state}/flash.bin"]
+  env: {}                       # optional, added to r7sd's environment
+  audio:
+    via: alsa                   # the program plays through ALSA (PipeWire's ALSA plugin)
+    outputs: [output_FL, output_FR]
+  midi:
+    via: alsa                   # the program reads the ALSA sequencer; r7s gives it {midi}
+  stopTimeout: 5                # seconds after closing its window, before SIGTERM
+  presets:                      # optional: named sounds a rig can pick (below)
+    vowels: {program: 8}                         # program change (0-based: slot 9)
+    dark-vowels: {program: 8, cc: {74: 40}}      # then CCs, in order
+    dx7: {args: [--syx, ~/banks/dx7.syx]}        # command-line flags
+  presetDelay: 1                # seconds after it opens its MIDI input, before MIDI presets
+---
+# in a Rig
+plugins:
+  - {id: fm1, app: fm1, preset: vowels}   # ui: false starts it closed (open it from the tray)
+connections:
+  midi:  [{from: "keys:midi_capture", to: "fm1:midi_in"}]
+  audio: [{from: "fm1:output_FL", to: "verb:input_1"}]
+```
+
+- **Command templates:** `{midi}` is the name of the sequencer port r7s
+  made for this app, `{state}` a folder kept for it under r7s's state
+  directory (`apps/<plugin id>`), `{client}` its JACK name (`r7s-<id>`).
+  `~` is expanded in each argument.
+- **Audio (`via: alsa`):** r7s starts the program with
+  `PIPEWIRE_ALSA='{ node.name = "r7s-<id>" node.autoconnect = false … }'`,
+  so its playback stream appears in JACK as `r7s-<id>:output_FL/FR` and
+  PipeWire doesn't wire it to the speakers itself. `outputs` lists the
+  ports; rigs use them as `<id>:<port>`. r7sd itself runs under pw-jack;
+  apps are started without PipeWire's libjack on their library path, so
+  programs that prefer JACK when they find a server (JUCE ones, like Helm)
+  use ALSA as declared. Programs that are JACK clients (`via: jack`, named
+  with `{client}`) and audio inputs come later. Programs that don't send any
+  audio until their stream is linked (fm1-live, Helm) are fine: r7s links
+  the outputs as soon as they appear.
+- **MIDI (`via: alsa`):** many programs (fm1-live, anything built on
+  midir/RtMidi) subscribe to sequencer sources once, at startup, and expose
+  no port to connect to later. So r7sd creates one source port per app,
+  `r7s-<id> midi`, before starting it, and passes its name as `{midi}`. When
+  the program has subscribed, r7s finds its input port by following that
+  subscription, and connects the rig's MIDI sources straight into it with
+  ALSA third-party subscriptions (what `aconnect` does). It re-checks every
+  pass, so a controller plugged in later, or a restarted program, is
+  wired again. App MIDI comes from Devices; MIDI from a plugin's output
+  into an app comes later.
+  - **Programs that open every input themselves** (JUCE, e.g. Helm) don't
+    take a `{midi}` port: at startup they subscribe to every source that
+    exists, with input ports that refuse third-party subscriptions. r7s
+    finds those by process (an ALSA sequencer client records its owner's
+    pid). Presets are sent straight to that port, which needs no
+    subscription. A rig connection whose source the program already
+    listens to shows Connected (r7s doesn't link it again, which would
+    double every note); one it isn't listening to can't be added, and shows
+    Pending with "restart it once the device is plugged in".
+- **Its window is the program.** For an app, "window open" means running:
+  - `ui` (default true) means "start it with the rig"; `ui: false` keeps it
+    closed until opened from the tray or `r7sctl window open`.
+  - Closing its window ends the program. Exit code 0 after that is the user
+    closing it: state `Closed`, no restart, no crash. Like a plugin window,
+    it stays closed until reopened, an apply changes the App or `ui`, or
+    r7sd restarts. A non-zero exit or a signal is a crash: restart with
+    backoff.
+  - The tray and `r7sctl window close` *hide* a running app's windows
+    (withdrawn from the window manager) rather than quitting it: it keeps
+    playing and keeps its state, and `window open` shows the same process
+    again. Only a stopped app (closed by the user, or `ui: false`) is
+    started by `window open`. Without X11 windows to hide, `window close`
+    stops it instead.
+  - r7s stops an app (rig change, `ui: false`, r7sd shutting down) the way
+    a window manager closes it: a `WM_DELETE_WINDOW` message to its X11
+    windows (found by `_NET_WM_PID`, or the X-Resource extension for
+    programs that don't set it), then SIGTERM after
+    `stopTimeout`, then SIGKILL. Programs that save state on exit
+    (fm1-live writes its flash) keep it.
+- **Rig status:** a `Closed` app doesn't make a rig Degraded; its
+  connections show `Pending (app closed)`.
+- **No `parameters:`.** An app is controlled by MIDI (and its own window);
+  its saved state is whatever the program keeps in `{state}`.
+- **Presets.** An App names its presets; a rig plugin picks one with
+  `preset:`, which must be one of them. A preset is either or both of:
+  - **MIDI** (`channel` 1–16, default 1; then `bank` 0–16383 as CC 0/32,
+    `program` 0–127, `cc: {number: value}` in the order written, and `midi:`
+    raw messages as hex, e.g. `"F0 7D 01 F7"`, for anything else). r7s sends
+    them from its own port for the app (the one `{midi}` names, which the
+    program already reads), so they don't need a MIDI Device. The App needs
+    `midi:`.
+  - **`args`**, added to the end of the command: for programs that load a
+    sound from a file or flag. Changing them restarts the program.
+  - **When MIDI is sent:** after each start or restart, `presetDelay`
+    seconds (default 1) after the program opens its MIDI input. Programs
+    boot after that point: deviant on fm1-live drops a program change sent
+    at once and takes one 0.2 s later. An apply that changes the preset
+    sends the new one live, without a restart. Showing a hidden window
+    doesn't resend.
+  - **Absolute messages, not knob turns.** Programs keep their own state
+    (deviant reloads its last preset from flash), so "turn PRESETS +8"
+    lands somewhere different each time; a program change doesn't.
+  - **Sent once, not enforced:** like a plugin preset, it sets a starting
+    sound; tweaks afterwards (from the app's window or a controller) stand
+    until the next start or preset change.
+  - Status shows the preset and whether it's been sent (`Pending` while the
+    app boots or its MIDI input isn't open); events log `PresetLoaded`.
+- **No PluginHost.** App plugins run on the built-in `app` runner; `host:` on
+  them is an error, and a Rig's `host:` doesn't apply to them.
+
 ### Rig
 
 The primary resource: a plugin graph plus its connections.
@@ -901,7 +1031,8 @@ offline Pi at a gig.
 ## Desktop tray
 
 A small tray icon for desktop sessions: it lists the active rig's plugins
-and opens or closes their windows. It's a client of the r7sd API, like
+and apps, and opens or closes their windows (for an app, hides or shows
+it while it runs, or starts it if it isn't running; see App). It's a client of the r7sd API, like
 `r7sctl` and the web UI, and it changes only live window state, never the
 YAML.
 
@@ -912,6 +1043,7 @@ YAML.
  ├─ ☑ synth                      ← window open; click to close
  ├─ ☐ verb                       ← click to open
  ├─   amp  (headless: jalv)      ← greyed out: its host has no windows
+ ├─ ☐ fm1  (app)                 ← an app: click to show it (or start it)
  ├─ ───────────────
  ├─ Open web UI
  └─ Quit tray
@@ -1132,3 +1264,10 @@ browser (THUNK, an 851 KB state) came back after a restart.
 | VST3 state | Standard `.vstpreset` files in the SDK's preset folders, converted to and from Carla's JUCE chunk; `preset:` on the plugin |
 | Saving VST3 state | `r7sctl preset save PLUGIN NAME`; r7sd writes the file, the rig is unchanged |
 | Rig parameters with a VST3 preset | Only explicit values are sent; others keep the preset's |
+| Standalone programs (emulators, synth apps) | An `App` kind (command, audio, MIDI), machine-specific like Device; rigs use `app: NAME` |
+| App status | Experimental: every program met so far needed its own case. `validate` says so on each App; docs and CLAUDE.md steer to an LV2/VST3 plugin when the instrument has one |
+| App audio | ALSA programs get `PIPEWIRE_ALSA` with `node.name = r7s-<id>` and `node.autoconnect = false`, so r7s wires them like plugins |
+| App MIDI | r7sd makes a sequencer port the program subscribes to at startup (`{midi}`), then connects rig MIDI sources into the program's own port with third-party subscriptions |
+| An app's window | The program itself: `ui` starts it, closing it (exit 0) is a user close, not a crash; tray and `r7sctl window` hide and show a running app (it keeps playing), or start a stopped one |
+| App presets | Named in the App: MIDI (program change, bank, CCs, raw) sent from r7s's own port `presetDelay` after the app opens its MIDI input, on every start and live on apply; or `args` added to the command. Absolute messages, never relative knob turns |
+| Stopping an app | `WM_DELETE_WINDOW` first, so programs save state, then SIGTERM, then SIGKILL |

@@ -32,6 +32,7 @@ KIND_ALIASES = {
     "activerig": "ActiveRig", "activerigs": "ActiveRig",
     "pluginhost": "PluginHost", "pluginhosts": "PluginHost", "host": "PluginHost", "hosts": "PluginHost",
     "config": "Config", "configs": "Config",
+    "app": "App", "apps": "App",
 }
 
 

@@ -21,7 +21,7 @@ from .loader import Loaded, LoadResult
 from .lv2.model import Plugin, Port
 from .lv2.world import PluginWorld
 from .hosts import DRIVERS, default_host, host_for, host_specs, jack_port_name
-from .schema import BUILTIN_HOST, Display, ParamMapping, PluginHostSpec, Rig, param_initial
+from .schema import APP_HOST, BUILTIN_HOST, Display, ParamMapping, PluginHostSpec, Rig, param_initial
 
 SECTIONS = ("audio", "midi")
 EPS = 1e-6
@@ -36,6 +36,7 @@ class Known:
     devices: frozenset[str] = frozenset()
     rigs: frozenset[str] = frozenset()
     hosts: frozenset[str] = frozenset()
+    apps: frozenset[str] = frozenset()
 
 
 def _a(word: str) -> str:
@@ -63,14 +64,19 @@ def validate_structure(
         specs=host_specs(result),
         default=default_host(result),
     )
+    apps = {r.name for r in result.of_kind("App")} | known.apps
     out: list[Diagnostic] = []
 
     for r in result.of_kind("Rig"):
-        out.extend(_check_rig(r, devices, hosts, ref_sev))
+        out.extend(_check_rig(r, devices, hosts, ref_sev, apps))
 
     for h in result.of_kind("PluginHost"):
         spec: PluginHostSpec = h.resource.spec
         caps = DRIVERS[spec.driver]
+        if spec.driver == "app" or h.name == APP_HOST:
+            out.append(h.diag("error", "apps run on r7s's built-in app runner: describe the program with "
+                              "kind: App, not a PluginHost", ("spec", "driver") if spec.driver == "app" else ()))
+            continue
         if not caps.implemented:
             out.append(h.diag("error", f"the {spec.driver} driver isn't implemented yet; use driver: jalv",
                               ("spec", "driver")))
@@ -113,7 +119,8 @@ class HostNames:
     default: str  # Config defaultHost, or the built-in host
 
 
-def _check_rig(r: Loaded, devices: set[str], hosts: HostNames, ref_sev: str) -> list[Diagnostic]:
+def _check_rig(r: Loaded, devices: set[str], hosts: HostNames, ref_sev: str,
+               apps: set[str] = frozenset()) -> list[Diagnostic]:
     rig: Rig = r.resource
     out: list[Diagnostic] = []
     ids: dict[str, int] = {}
@@ -133,6 +140,10 @@ def _check_rig(r: Loaded, devices: set[str], hosts: HostNames, ref_sev: str) -> 
         if p.host and p.host not in hosts.names:
             out.append(r.diag(ref_sev, f"no PluginHost named {p.host!r}" + _close(p.host, hosts.names),
                               (*path, "host")))
+        if p.app is not None:
+            if p.app not in apps:
+                out.append(r.diag(ref_sev, f"no App named {p.app!r}" + _close(p.app, apps), (*path, "app")))
+            continue
         out.extend(_check_host_support(r, p, host_for(p, rig.spec, hosts.default), hosts, path))
         for sym, v in p.parameters.items():
             if isinstance(v, ParamMapping) and v.device and v.device not in devices:
@@ -140,6 +151,19 @@ def _check_rig(r: Loaded, devices: set[str], hosts: HostNames, ref_sev: str) -> 
                     r.diag(ref_sev, f"no Device named {v.device!r}" + _close(v.device, devices),
                            (*path, "parameters", sym, "device"))
                 )
+
+    app_ids = {p.id for p in rig.spec.plugins if p.app is not None}
+    for j, conn in enumerate(rig.spec.connections.midi):
+        try:
+            src, dst = parse_endpoint(conn.from_), parse_endpoint(conn.to)
+        except EndpointError:
+            continue
+        if dst.node in app_ids and src.node in ids:
+            out.append(r.diag("error", f"{dst.node} is an app: its MIDI comes from Devices; MIDI from a plugin "
+                              "into an app isn't supported yet", ("spec", "connections", "midi", j, "from")))
+        if src.node in app_ids:
+            out.append(r.diag("error", f"{src.node} is an app and has no MIDI outputs",
+                              ("spec", "connections", "midi", j, "from")))
 
     edges: dict[str, set[str]] = {pid: set() for pid in ids}
     seen_edges: dict[tuple[str, str, str], int] = {}
@@ -269,11 +293,32 @@ def validate_environment(result: LoadResult, world: PluginWorld, context: LoadRe
     """Tier 2 plugin checks. Hardware is checked by validate_hardware.
     `context` (the store merged with the input) is where hosts and Config
     are looked up, so a rig can use a PluginHost applied earlier."""
+    from .apps import app_specs  # noqa: PLC0415
+
     ctx = context or result
     specs, default = host_specs(ctx), default_host(ctx)
+    apps = app_specs(ctx)
     out: list[Diagnostic] = []
+    for a in result.of_kind("App"):
+        out.extend(_check_app_env(a))
     for r in result.of_kind("Rig"):
-        out.extend(_check_rig_env(r, world, lambda p, rig=r.resource: _driver(specs, host_for(p, rig.spec, default))))
+        out.extend(_check_rig_env(r, world, lambda p, rig=r.resource: _driver(specs, host_for(p, rig.spec, default)),
+                                  apps))
+    return out
+
+
+def _check_app_env(a: Loaded) -> list[Diagnostic]:
+    from .apps import executable_problem  # noqa: PLC0415
+
+    spec = a.resource.spec
+    out = [a.diag("info", "App is experimental: expect corner cases, and changes to the App schema; if this "
+                  "instrument is also an LV2 or VST3 plugin, use that instead", (), tier=2)]
+    if (why := executable_problem(spec.command)) is not None:
+        out.append(a.diag("error", why, ("spec", "command", 0), tier=2))
+    if spec.midi is not None and not any("{midi}" in arg for arg in spec.command):
+        out.append(a.diag("info", "the command doesn't pass {midi}: fine for programs that open every MIDI "
+                          "input themselves (like Helm); r7s finds their inputs by process", ("spec", "command"),
+                          tier=2))
     return out
 
 
@@ -351,13 +396,25 @@ def _d(r: Loaded, sev: str, msg: str, path) -> Diagnostic:
     return r.diag(sev, msg, path, tier=2)
 
 
-def _check_rig_env(r: Loaded, world: PluginWorld, driver_of=lambda p: None) -> list[Diagnostic]:
+def _check_rig_env(r: Loaded, world: PluginWorld, driver_of=lambda p: None, apps=None) -> list[Diagnostic]:
+    from .apps import app_plugin  # noqa: PLC0415
+
     rig: Rig = r.resource
     out: list[Diagnostic] = []
     resolved: dict[str, Plugin] = {}
 
     for i, p in enumerate(rig.spec.plugins):
         path = ("spec", "plugins", i)
+        if p.app is not None:
+            spec = (apps or {}).get(p.app)
+            if spec is not None:  # a missing App is reported by tier 1
+                resolved[p.id] = app_plugin(p.app, spec)
+                if p.preset is not None and p.preset not in spec.presets:
+                    have = sorted(spec.presets)
+                    hint = _close(p.preset, set(have)) or (f"; it has {', '.join(have)}" if have
+                                                           else "; it defines no presets")
+                    out.append(_d(r, "error", f"App {p.app!r} has no preset {p.preset!r}{hint}", (*path, "preset")))
+            continue
         if p.format == "vst3":
             driver = driver_of(p)
             if driver is not None and "vst3" not in DRIVERS[driver].formats:

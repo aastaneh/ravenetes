@@ -28,7 +28,12 @@ class InstanceSpec:
     preset_uri: str | None = None
     # Hosts that load presets by name (Carla lists LV2 presets as programs).
     preset_label: str | None = None
-    format: str = "lv2"  # "lv2" | "vst3"
+    format: str = "lv2"  # "lv2" | "vst3" | "app"
+    # Apps (format "app"): the program, as written in the App (templates unexpanded).
+    command: tuple[str, ...] = ()
+    env: tuple[tuple[str, str], ...] = ()
+    stop_timeout: float = 5.0
+    midi: bool = False  # r7s makes a sequencer port for it ({midi})
 
     @property
     def client(self) -> str:

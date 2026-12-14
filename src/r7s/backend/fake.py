@@ -36,7 +36,7 @@ class FakeInstance:
                     ports[name] = "midi"
         # Windows, like Carla: only if the driver has them and the plugin has a UI.
         self.has_window = DRIVERS[backend.driver].ui and bool(plugin and plugin.has_ui)
-        self.window = False
+        self.window = backend.driver == "app"  # an app's window comes up with it
         self.window_calls: list[bool] = []
         self.events: list[dict] = []
         backend.graph.add_client(spec.client, ports)
@@ -78,6 +78,23 @@ class FakeInstance:
     def take_events(self) -> list[dict]:
         out, self.events = self.events, []
         return out
+
+    @property
+    def exit_zero_is_close(self) -> bool:
+        return self.backend.driver == "app"  # like AppInstance: its window is the program
+
+    def hide(self) -> bool:
+        self.window = False
+        return True
+
+    def show(self) -> bool:
+        self.window = True
+        return True
+
+    def user_closes_app(self) -> None:
+        """The user closed an app's window: the program exits with 0."""
+        self._rc = 0
+        self.backend.graph.remove_client(self.spec.client)
 
     def crash(self, rc: int = -11) -> None:
         self._rc = rc

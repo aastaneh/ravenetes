@@ -88,6 +88,20 @@ class DeviceResolution:
                 return n, None
         return None, f"{names[0]!r} is not visible in JACK"
 
+    def seq_source(self, index: int, port_name: str) -> tuple[tuple[int, int] | None, str | None]:
+        """(sequencer address of MIDI capture port `index`, None) or (None, why);
+        for apps, which r7s wires over the sequencer, not JACK."""
+        if "device" in self.errors:
+            return None, self.errors["device"]
+        if self.midi is None:
+            return None, self.midi_error or f"MIDI ports of {self.label} are unknown"
+        ports = self.midi.get("capture", [])
+        if not ports:
+            return None, f"{self.label} has no MIDI inputs"
+        if index > len(ports):
+            return None, f"{self.label} has {len(ports)} MIDI inputs; {port_name!r} doesn't exist"
+        return ports[index - 1].seq.address, None
+
     def _midi_port(self, direction, index, port_name, jack_ports):
         if self.midi is None:
             return None, self.midi_error or f"MIDI ports of {self.label} are unknown"

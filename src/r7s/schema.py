@@ -162,7 +162,7 @@ class DeviceSpec(Model):
 
 # --- Rig -----------------------------------------------------------------
 
-PLUGIN_FORMATS = ("lv2", "vst3", "clap")
+PLUGIN_FORMATS = ("lv2", "vst3", "clap", "app")
 
 
 class PluginSpec(Model):
@@ -171,6 +171,7 @@ class PluginSpec(Model):
     lv2: str | None = None
     vst3: str | None = None
     clap: str | None = None
+    app: Name | None = None  # an App resource: a standalone program, not a plugin
     bundle: str | None = None
     # A preset of this plugin, by label or URI: restores state that isn't a
     # simple control (sample paths, kits, IRs); values in `parameters` win.
@@ -182,11 +183,16 @@ class PluginSpec(Model):
     def _one_format(self) -> PluginSpec:
         set_ = [f for f in PLUGIN_FORMATS if getattr(self, f)]
         if len(set_) != 1:
-            raise ValueError("set exactly one plugin format: 'lv2', 'vst3', or 'clap'")
+            raise ValueError("set exactly one of 'lv2', 'vst3', 'clap' (plugins) or 'app' (an App)")
+        if self.app is not None:
+            if self.host is not None:
+                raise ValueError("an app doesn't run on a PluginHost; remove 'host'")
+            if self.parameters:
+                raise ValueError("apps have no 'parameters'; they're controlled over MIDI (a preset can set their sound)")
         if self.bundle is not None and self.lv2 is None:
             raise ValueError("'bundle' only applies to lv2 plugins")
-        if self.preset is not None and self.lv2 is None and self.vst3 is None:
-            raise ValueError("'preset' only applies to lv2 and vst3 plugins")
+        if self.preset is not None and self.lv2 is None and self.vst3 is None and self.app is None:
+            raise ValueError("'preset' only applies to lv2 and vst3 plugins, and apps")
         return self
 
     @property
@@ -231,6 +237,7 @@ class Display(str, Enum):
 
 DRIVERS = ("jalv", "carla", "mod-host")
 BUILTIN_HOST = "jalv"  # always exists; a stored PluginHost/jalv replaces it
+APP_HOST = "app"  # the built-in runner for App plugins; not a PluginHost users write
 
 
 class JalvHostSpec(Model):
@@ -246,7 +253,7 @@ class ModHostSpec(Model):
 
 
 class PluginHostSpec(Model):
-    driver: Literal["jalv", "carla", "mod-host"]
+    driver: Literal["jalv", "carla", "mod-host", "app"]  # "app": internal, the App runner
     # Whether plugins asking for `ui: true` get a native window.
     display: Display = Display.auto
     jalv: JalvHostSpec | None = None
@@ -263,6 +270,8 @@ class PluginHostSpec(Model):
     @property
     def settings(self):
         """The driver's own block (defaults if not set)."""
+        if self.driver == "app":
+            return None
         block = getattr(self, self.driver.replace("-", "_"))
         if block is None:
             block = {"jalv": JalvHostSpec, "carla": CarlaHostSpec, "mod-host": ModHostSpec}[self.driver]()
@@ -355,6 +364,92 @@ class PluginHost(_Resource):
     spec: PluginHostSpec
 
 
+# --- App -------------------------------------------------------------------
+
+APP_TEMPLATES = ("midi", "state", "client", "id")
+
+
+class AppAudio(Model):
+    via: Literal["alsa"] = "alsa"  # the program plays through ALSA (PipeWire's ALSA plugin)
+    outputs: list[Annotated[str, Field(pattern=r"^[A-Za-z0-9_]+$")]] = Field(min_length=1)
+
+
+class AppMidi(Model):
+    via: Literal["alsa"] = "alsa"  # the program reads the ALSA sequencer; r7s gives it {midi}
+
+
+MidiByte = Annotated[int, Field(ge=0, le=127)]
+
+
+class AppPreset(Model):
+    """A named sound for an App: MIDI sent after it starts, and/or flags."""
+
+    channel: int = Field(1, ge=1, le=16)
+    bank: int | None = Field(None, ge=0, le=16383)  # CC 0 (MSB) and CC 32 (LSB)
+    program: MidiByte | None = None
+    cc: dict[MidiByte, MidiByte] = Field(default_factory=dict)  # in the order written
+    midi: list[str] = Field(default_factory=list)  # raw messages, as hex
+    args: list[str] = Field(default_factory=list)  # added to the end of the command
+
+    @field_validator("midi")
+    @classmethod
+    def _hex(cls, v: list[str]) -> list[str]:
+        for msg in v:
+            try:
+                data = bytes.fromhex(msg)
+            except ValueError:
+                raise ValueError(f"{msg!r} isn't MIDI bytes in hex (like \"B0 4A 28\")") from None
+            if not data or data[0] < 0x80:
+                raise ValueError(f"{msg!r} doesn't start with a MIDI status byte (80-FF)")
+        return v
+
+    @model_validator(mode="after")
+    def _something(self) -> AppPreset:
+        if self.bank is None and self.program is None and not self.cc and not self.midi and not self.args:
+            raise ValueError("a preset needs at least one of 'program', 'bank', 'cc', 'midi' or 'args'")
+        return self
+
+    @property
+    def sends_midi(self) -> bool:
+        return self.bank is not None or self.program is not None or bool(self.cc) or bool(self.midi)
+
+
+class AppSpec(Model):
+    """A standalone program run as part of a rig (docs/DESIGN.md, App)."""
+
+    command: list[str] = Field(min_length=1)
+    env: dict[str, str] = Field(default_factory=dict)
+    audio: AppAudio
+    midi: AppMidi | None = None
+    stop_timeout: float = Field(5.0, alias="stopTimeout", ge=0, le=120)
+    presets: dict[Name, AppPreset] = Field(default_factory=dict)
+    preset_delay: float = Field(1.0, alias="presetDelay", ge=0, le=60)
+
+    @model_validator(mode="after")
+    def _midi_presets_need_midi(self) -> AppSpec:
+        if self.midi is None:
+            for name, p in self.presets.items():
+                if p.sends_midi:
+                    raise ValueError(f"preset {name!r} sends MIDI, so the App needs 'midi:' "
+                                     "(r7s sends presets on the sequencer port {midi} names)")
+        return self
+
+    @field_validator("command")
+    @classmethod
+    def _templates(cls, v: list[str]) -> list[str]:
+        for arg in v:
+            for name in re.findall(r"\{([^{}]*)\}", arg):
+                if name not in APP_TEMPLATES:
+                    raise ValueError(f"unknown template {{{name}}}; use {', '.join('{' + t + '}' for t in APP_TEMPLATES)}")
+        return v
+
+
+class App(_Resource):
+    kind: Literal["App"]
+    metadata: Metadata
+    spec: AppSpec
+
+
 class Config(_Resource):
     kind: Literal["Config"]
     metadata: ConfigMetadata = Field(default_factory=ConfigMetadata)
@@ -366,7 +461,8 @@ KINDS: dict[str, type[_Resource]] = {
     "Rig": Rig,
     "ActiveRig": ActiveRig,
     "PluginHost": PluginHost,
+    "App": App,
     "Config": Config,
 }
 
-Resource = Union[Device, Rig, ActiveRig, PluginHost, Config]
+Resource = Union[Device, Rig, ActiveRig, PluginHost, App, Config]

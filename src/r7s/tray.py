@@ -77,8 +77,13 @@ def menu_model(status: dict | None, error: str | None = None) -> Model:
     entries = []
     for pid, p in (rs.get("plugins") or {}).items():
         window = p.get("window")
-        toggle = p.get("state") == "Running" and window in ("open", "closed")
+        app = p.get("host") == "app"
+        # An app's window is the program: a closed app can be started from here.
+        live = p.get("state") == "Running" or (app and p.get("state") == "Closed")
+        toggle = live and window in ("open", "closed")
         note = None if toggle else _short_note(p)
+        if app and toggle:
+            note = "app"
         label = pid if note is None else f"{pid}  ({note})"
         entries.append(Entry(pid, label, window == "open", toggle, note))
     xruns = rs.get("xruns", 0)

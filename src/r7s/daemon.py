@@ -20,6 +20,8 @@ from urllib.parse import parse_qs, urlparse
 from . import __version__
 from .api import Api, dumps
 from .backend.base import Backend, BackendError
+from .app_midi import AppMidi
+from .backend.app import AppBackend
 from .backend.carla import CarlaBackend
 from .client import default_socket
 from .backend.jalv import JalvBackend, clear_work_tree
@@ -150,6 +152,8 @@ def make_world(res: LoadResult) -> PluginWorld:
 def make_backend(name: str, spec: PluginHostSpec, res: LoadResult, state_dir: Path | None = None) -> Backend:
     """The backend for one PluginHost. Each host gets its own work dir, so a
     host starting up never clears files under another host's plugins."""
+    if spec.driver == "app":
+        return AppBackend(state_dir / "apps" if state_dir is not None else None)
     work_dir = state_dir / "hosts" / name if state_dir is not None else None
     paths = resolve_plugin_paths((), res).paths
     if spec.driver == "jalv":
@@ -246,6 +250,7 @@ def main(argv: list[str] | None = None) -> None:
         make_cc_router=lambda sink: CcRouter(sink),
         eventlog=events,
         make_sink=make_sink,
+        app_midi=AppMidi(),
     )
     api = Api(store, reconciler, make_world, inventory.snapshot, args.socket)
     ui = UiServer(reconciler, store, lambda: api.status()[1])
