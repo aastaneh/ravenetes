@@ -19,6 +19,8 @@ class FakeInstance:
         self.params = dict(params)
         self.sets: list[tuple[str, float]] = []
         self._rc: int | None = None
+        self.death: str | None = None  # like Carla's: died, its process lives on
+        self.reaped = False
         self.shared = backend.shared  # all instances share one "process"
         if backend.shared:
             self._pid = backend.shared_pid
@@ -46,7 +48,7 @@ class FakeInstance:
         return self._pid
 
     def alive(self) -> bool:
-        return self._rc is None
+        return self._rc is None and self.death is None
 
     def exit_code(self) -> int | None:
         return self._rc
@@ -106,6 +108,15 @@ class FakeInstance:
     def user_closes_app(self) -> None:
         """The user closed an app's window: the program exits with 0."""
         self._rc = 0
+        self.backend.graph.remove_client(self.spec.client)
+
+    def bridge_dies(self) -> None:
+        """Like a Carla plugin whose bridge died: the helper lives on, and so
+        does the JACK client, silent, until reap()."""
+        self.death = "its plugin bridge stopped (it crashed or was killed)"
+
+    def reap(self) -> None:
+        self.reaped = True
         self.backend.graph.remove_client(self.spec.client)
 
     def crash(self, rc: int = -11) -> None:

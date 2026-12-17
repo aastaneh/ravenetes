@@ -170,6 +170,7 @@ class CarlaInstance:
         self.window = False  # the window's actual state, from the helper's events
         self._requested = False  # what r7s last asked for
         self._removed = False
+        self.death: str | None = None  # why it died while its helper lives on (a dead bridge)
         self._events: list[dict] = []
         self._lock = threading.Lock()
 
@@ -185,6 +186,11 @@ class CarlaInstance:
                     self._requested = self.window
             elif msg.get("event") == "error":
                 self._events.append({"kind": "error", "message": msg.get("message", "")})
+            elif msg.get("event") == "died":
+                self.death = msg.get("message") or "it stopped"
+                self.window = self._requested = False
+        if msg.get("event") == "died" and self.backend.on_change is not None:
+            self.backend.on_change()  # wake the reconciler
 
     def take_events(self) -> list[dict]:
         with self._lock:
@@ -196,10 +202,26 @@ class CarlaInstance:
         return self.helper.pid
 
     def alive(self) -> bool:
-        return not self._removed and self.helper.alive()
+        return not self._removed and self.death is None and self.helper.alive()
 
     def exit_code(self) -> int | None:
         return self.helper.proc.poll()
+
+    def reap(self) -> None:
+        """After a death the helper outlived (a dead bridge): unload the
+        plugin, or end its own helper, so the restart can have its JACK
+        client name back."""
+        if self.death is None or self._removed:
+            return
+        if self.shared and self.helper.alive():
+            try:
+                self.helper.request({"op": "remove", "id": self.spec.id}, timeout=5.0)
+            except BackendError as e:
+                log.warning("removing dead %s from Carla: %s", self.spec.client, e)
+        elif not self.shared:
+            self.helper.quit(2.0)
+        self.backend.forget(self)
+        self._removed = True
 
     def set_param(self, symbol: str, value: float) -> None:
         if not self.alive():

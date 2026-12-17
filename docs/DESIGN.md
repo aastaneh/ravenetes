@@ -847,6 +847,28 @@ Every discovery and diagnostic command supports `-o json`.
     only, no Qt). The driver is an r7s helper process that loads the library
     and takes line commands on stdin, the same contract as jalv. A bug would
     be in our helper, not something to patch in Carla.
+  - **A dead bridge is a crashed plugin.** When a bridged plugin's process
+    (a Windows bridge under Wine, say) dies, the helper lives on, and Carla
+    reports no error: it deactivates the plugin and closes its window, and
+    the JACK client stays, silent. r7s never deactivates a plugin, so the
+    helper checks each plugin's `PARAMETER_ACTIVE` while idle (every 0.5 s,
+    and at once when a window closes) and sends
+    `{"event": "died", "id", "message"}`. r7sd then treats that plugin as
+    crashed (a `Crashed` event with the reason, the usual backoff), and
+    before restarting it removes the dead plugin from the helper, or ends
+    a helper of its own, which frees its JACK client name. Other plugins in
+    a shared helper keep running.
+  - **No network: OSC is off.** Carla's engine starts an OSC
+    remote-control server by default, on TCP and UDP ports from 22752 on,
+    bound to every interface: anyone on the network could reach it. r7s
+    drives Carla through the helper's stdin and stdout, and Carla's bridges
+    talk over shared memory, so nothing needs it. The helper turns it off
+    (`ENGINE_OPTION_OSC_ENABLED` 0, both ports -1) before starting either
+    engine, the JACK one and the probe's Dummy one. That also matters for
+    Wine: processes Carla starts (a bridge, and through the launcher
+    `wineserver` and `explorer.exe`) inherited the open sockets and kept
+    them after the helper exited. r7sd's own listener is the web UI, on
+    127.0.0.1 unless `Config` says otherwise.
   - **One JACK client per plugin, even in a shared process.** In Carla's
     multiple-clients engine mode, each plugin registers its own JACK client
     under the name r7s gives it (`r7s-<id>`). No extra engine client
@@ -1648,3 +1670,5 @@ perPlugin` is unchanged (every plugin alone), and is now the default.
 | Windows plugins on a shared Carla host | Each in a Carla helper of its own, so a crash in Carla's bridge code takes down one plugin, not the host; native plugins still share. No setting for now |
 | Default Carla `process` | `perPlugin` (was `shared`): a crash stops one plugin; about 15 MB and 1.5 % of a core per plugin. `shared` is opt-in |
 | Hardware synth presets | Named on the Device (`presets`, the App preset model without `args`); a Rig picks one per device in `devices:`. Sent from r7s's own sequencer port to the device's first MIDI input `presetDelay` after it appears, once per appearance and on a changed preset |
+| Carla's OSC server | Off in both engines: r7s never uses it, and Carla binds it to every interface. r7sd's only network listener is the web UI, on 127.0.0.1 by default |
+| Dead bridged plugins | The helper watches each plugin's active flag (Carla's only sign a bridge died) and reports it; r7sd restarts that plugin like any crash, after removing the dead one |

@@ -1,7 +1,7 @@
 """A fake Carla helper: speaks r7s's JSON-line protocol without Carla.
 
 Test hooks: a `set` of symbol "_close_window" acts like the user closing the
-plugin's window; the uri "urn:fail" fails to load; R7S_FAKE_FATAL=1 fails at
+plugin's window, "_bridge_dies" like its Wine bridge dying; the uri "urn:fail" fails to load; R7S_FAKE_FATAL=1 fails at
 startup like a missing JACK server.
 """
 
@@ -40,7 +40,9 @@ for line in sys.stdin:
         send({"reply": "ok", "name": c["client"], "hasWindow": True,
               "env": {"LV2_PATH": os.environ.get("LV2_PATH")}})
     elif op == "set":
-        if c["symbol"] == "_close_window":
+        if c["symbol"] == "_bridge_dies":  # Carla deactivates it and closes its window
+            send({"event": "died", "id": c["id"], "message": "its plugin bridge stopped (it crashed or was killed)"})
+        elif c["symbol"] == "_close_window":
             send({"event": "window", "id": c["id"], "open": False, "crashed": False})
         elif c["id"] not in loaded:
             send({"event": "error", "id": c["id"], "message": "not loaded"})

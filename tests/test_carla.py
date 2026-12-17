@@ -110,6 +110,28 @@ def test_a_dead_shared_helper_takes_every_plugin_and_the_next_start_respawns():
     b.close()
 
 
+@pytest.mark.parametrize("process", ["shared", "perPlugin"])
+def test_a_dead_bridge_is_a_dead_plugin_and_reaping_frees_it(process):
+    """The helper outlives a dead bridge; r7s must notice, and unload it."""
+    woke = []
+    b = backend(process)
+    b.on_change = lambda: woke.append(1)
+    a = b.start(InstanceSpec("a", "urn:a", host="carla"), {})
+    c = b.start(InstanceSpec("c", "urn:c", host="carla"), {})
+    a.set_param("_bridge_dies", 0)
+    assert wait_for(lambda: not a.alive()) and woke
+    assert a.helper.alive() and a.exit_code() is None and "bridge stopped" in a.death
+    assert c.alive()  # its neighbour is fine
+    a.reap()
+    if process == "shared":
+        assert a.helper.alive() and c.alive()  # unloaded from the shared helper
+    else:
+        assert wait_for(lambda: not a.helper.alive())  # its own helper ended
+    a2 = b.start(InstanceSpec("a", "urn:a", host="carla"), {})
+    assert a2.alive() and a2.death is None
+    b.close()
+
+
 def test_bundles_go_on_the_helpers_lv2_path(tmp_path):
     b = CarlaBackend("carla", "perPlugin", ["/lv2"], bundles=[str(tmp_path / "x.lv2")], command=FAKE)
     inst = b.start(InstanceSpec("a", "urn:a", host="carla", bundle=str(tmp_path / "own" / "y.lv2")), {})
@@ -165,3 +187,22 @@ def test_colliding_port_names_are_rejected_on_carla(monkeypatch):
     # the same plugin is fine on jalv, which names ports by symbol
     r = parse(rig(plugins="- {id: s, lv2: urn:r7s:test:synth}"))
     assert [d for d in validate_environment(r, WORLD) if d.severity == "error"] == []
+
+
+def test_carla_helpers_turn_off_the_osc_network_server():
+    """Carla's OSC server is on by default and listens on every interface."""
+    import types  # noqa: PLC0415
+
+    from r7s.backend.carla_host import _no_network  # noqa: PLC0415
+
+    cb = types.SimpleNamespace(ENGINE_OPTION_OSC_ENABLED=15, ENGINE_OPTION_OSC_PORT_TCP=16,
+                               ENGINE_OPTION_OSC_PORT_UDP=17)
+    calls = []
+    host = types.SimpleNamespace(set_engine_option=lambda opt, value, s: calls.append((opt, value)))
+    _no_network(cb, host)
+    assert calls == [(15, 0), (16, -1), (17, -1)]
+    # and both engines call it before starting
+    src = open(_no_network.__code__.co_filename).read()
+    for engine in ('engine_init("Dummy"', 'engine_init("JACK"'):
+        before = src[:src.index(engine)].rsplit("def ", 1)[1]
+        assert "_no_network(cb, host)" in before, engine

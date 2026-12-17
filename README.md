@@ -871,6 +871,8 @@ Every command takes `-o json`. Files can be directories (`-R` to recurse) or
 - **Live events** as they happen.
 
 It listens on `localhost:7377` only, unless you set `Config.spec.ui.listen`.
+That's r7s's only network port: Carla's own OSC remote-control server,
+which would otherwise listen on every interface, is turned off.
 To view a headless Pi from your laptop:
 
 ```bash

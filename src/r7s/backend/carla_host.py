@@ -26,6 +26,7 @@ helper -> r7sd:
     {"reply": "ok" | "error", "message"?, ...}                 one per reply op, in order
     {"event": "window", "id", "open": bool, "crashed": bool}   a window opened/closed
     {"event": "error", "id"?, "message"}                       e.g. a failed `set`
+    {"event": "died", "id", "message"}                         its bridge stopped: crashed
 
 Every Carla call happens on the main thread, which also runs engine_idle():
 window events and callbacks depend on it. A reader thread only queues stdin.
@@ -50,10 +51,12 @@ import queue
 import re
 import sys
 import threading
+import time
 
 BINDINGS_DIR = os.environ.get("R7S_CARLA_BINDINGS", "/usr/share/carla")
 LIB_DIR = os.environ.get("R7S_CARLA_LIB", "/usr/lib/carla")
 IDLE_SECONDS = 0.03
+HEALTH_SECONDS = 0.5  # how often the helper checks its plugins are still active
 
 
 def _protocol_stream():
@@ -272,6 +275,17 @@ def discovery_unique_id(path: str, platform: str) -> int | None:
     return int(m.group(1)) & 0xFFFFFFFF if m else None
 
 
+def _no_network(cb, host) -> None:
+    """Turn off Carla's OSC remote control. It's on by default and listens on
+    every interface (TCP and UDP from port 22752); r7s talks to Carla over
+    stdin/stdout, and bridges over shared memory, so nothing needs it. Carla's
+    children (bridges, and through the Wine launcher wineserver) would also
+    inherit the open sockets."""
+    host.set_engine_option(cb.ENGINE_OPTION_OSC_ENABLED, 0, "")
+    host.set_engine_option(cb.ENGINE_OPTION_OSC_PORT_TCP, -1, "")
+    host.set_engine_option(cb.ENGINE_OPTION_OSC_PORT_UDP, -1, "")
+
+
 def probe(path: str, platform: str = "native", fmt: str = "vst3") -> int:
     # The class ID is only a VST3's, and a Windows DLL can't be loaded here.
     class_id = vst3_class_id(path) if platform == "native" and fmt == "vst3" else None
@@ -285,6 +299,7 @@ def probe(path: str, platform: str = "native", fmt: str = "vst3") -> int:
     host.set_engine_option(cb.ENGINE_OPTION_PROCESS_MODE, cb.ENGINE_PROCESS_MODE_CONTINUOUS_RACK, "")
     host.set_engine_option(cb.ENGINE_OPTION_PATH_BINARIES, 0, LIB_DIR)
     _wine_options(cb, host)
+    _no_network(cb, host)
     if not host.engine_init("Dummy", "r7s-probe"):
         send({"error": f"Carla's engine didn't start: {host.get_last_error()}"})
         return 1
@@ -333,8 +348,25 @@ def main() -> int:
     params: dict[str, dict[str, int]] = {}  # id -> symbol -> Carla parameter index
     requested: dict[str, bool] = {}  # id -> window state r7sd last asked for
 
+    dead: set[str] = set()  # ids already reported as died
+
+    def check_alive(pid: int) -> bool:
+        """A bridged plugin whose process died stays loaded, deactivated, with
+        no error callback; r7s never deactivates plugins, so inactive = dead."""
+        rid = order[pid]
+        if rid in dead:
+            return False
+        if host.get_internal_parameter_value(pid, cb.PARAMETER_ACTIVE) >= 0.5:
+            return True
+        dead.add(rid)
+        send({"event": "died", "id": rid,
+              "message": "its plugin bridge stopped (it crashed or was killed)"})
+        return False
+
     def on_event(handle, action, plugin_id, v1, v2, v3, vf, vs):
         if action == cb.ENGINE_CALLBACK_UI_STATE_CHANGED and 0 <= plugin_id < len(order):
+            if v1 != 1 and not check_alive(plugin_id):
+                return  # the window went with the bridge: report the death, not a close
             send({"event": "window", "id": order[plugin_id], "open": v1 == 1, "crashed": v1 == -1})
 
     host.set_engine_callback(on_event)
@@ -342,6 +374,7 @@ def main() -> int:
     host.set_engine_option(cb.ENGINE_OPTION_PATH_BINARIES, 0, LIB_DIR)
     host.set_engine_option(cb.ENGINE_OPTION_PATH_RESOURCES, 0, os.path.join(LIB_DIR, "resources"))
     _wine_options(cb, host)
+    _no_network(cb, host)
     if not host.engine_init("JACK", os.environ.get("R7S_CARLA_CLIENT", "r7s-carla")):
         send({"event": "fatal", "message": f"Carla engine didn't start: {host.get_last_error() or 'no JACK?'}"})
         return 1
@@ -479,6 +512,7 @@ def main() -> int:
             host.show_custom_ui(pid, False)
         host.remove_plugin(pid)  # later plugins move down one index
         order.pop(pid)
+        dead.discard(rid)
         params.pop(rid, None)
         formats.pop(rid, None)
 
@@ -520,6 +554,7 @@ def main() -> int:
         return True
 
     running = True
+    next_check = time.monotonic() + HEALTH_SECONDS
     while running:
         try:
             c = cmds.get(timeout=IDLE_SECONDS)
@@ -529,6 +564,10 @@ def main() -> int:
         except queue.Empty:
             pass
         host.engine_idle()
+        if time.monotonic() >= next_check:
+            next_check = time.monotonic() + HEALTH_SECONDS
+            for pid in range(len(order)):
+                check_alive(pid)
 
     while order:  # remove() shortens the list
         remove(order[-1])

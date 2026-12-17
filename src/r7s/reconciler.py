@@ -347,11 +347,20 @@ class Reconciler:
                 rec.last_exit = rc
                 rec.tail = m.instance.output_tail()
                 rec.next_attempt = now + rec.backoff
-                if getattr(m.instance, "shared", False) and rc is not None:
+                # died while its process lives on (a Carla bridge): say why, and
+                # unload what's left so the restart can have its JACK client name
+                death = getattr(m.instance, "death", None)
+                if death is not None:
+                    rec.last_error = death
+                    try:
+                        m.instance.reap()
+                    except Exception as e:  # noqa: BLE001 - the restart reports what's wrong
+                        log.warning("cleaning up after %s: %s", pid, e)
+                if getattr(m.instance, "shared", False) and rc is not None and death is None:
                     shared_deaths.setdefault((m.spec.host, m.instance.pid), []).append(pid)
                 else:
                     self.event("plugin", "Crashed", f"plugin/{pid}",
-                               f"exited with {rc}; restarting in {rec.backoff:g}s")
+                               f"{death or f'exited with {rc}'}; restarting in {rec.backoff:g}s")
                 rec.backoff = min(rec.backoff * 2, BACKOFF_MAX)
                 # Keep edge ownership: JACK dropped the edges with the client,
                 # and they're reported as "Restored" when it comes back.

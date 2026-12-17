@@ -460,6 +460,25 @@ def test_a_shared_host_crash_is_one_event_and_everything_restarts(h):
     assert carla.latest("amp").alive() and carla.latest("syn").alive()
 
 
+def test_a_dead_bridge_on_a_shared_host_restarts_only_that_plugin(h):
+    h.put(DEVICE + "---" + CARLA.replace("display: auto", "display: auto, carla: {process: shared}") + "---" + carla_rig())
+    h.sync()
+    carla = h.backends["carla"]
+    amp, syn = carla.latest("amp"), carla.latest("syn")
+    amp.bridge_dies()  # its JACK client lingers, silent
+    h.sync(1)
+    assert amp.reaped and "r7s-amp:in" not in h.graph.ports()  # unloaded before the restart
+    st = h.rig_status()["plugins"]["amp"]
+    assert st["state"] == "CrashLoop" and "bridge stopped" in st["lastError"]
+    crashes = [e for e in h.r.events if e.reason in ("HostCrashed", "Crashed")]
+    assert len(crashes) == 1 and crashes[0].object == "plugin/amp" and "bridge stopped" in crashes[0].message
+    h.clock.t += 2
+    h.sync()
+    assert carla.latest("amp") is not amp and carla.latest("amp").alive()
+    assert carla.latest("syn") is syn and syn.alive()  # its neighbour never stopped
+    assert h.rig_status()["plugins"]["amp"]["state"] == "Running"
+
+
 def test_replacing_or_removing_a_host_closes_its_backend(h):
     h.put(DEVICE + "---" + CARLA + "---" + carla_rig())
     h.sync()
